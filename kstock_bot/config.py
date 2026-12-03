@@ -164,9 +164,12 @@ class GuardConfig:
     trail_bars: int = 5                   # 최근 5개 1분봉(완성된 봉) 저점 바로 아래
     trail_min_step: float = 0.003         # 0.3% 이상 올라갈 때만 다시 걸기 (주문 너무 자주 바꾸지 않게)
     trail_gap: float = 0.004              # 현재가와 최소 0.4% 간격 (너무 바짝 붙이면 흔들기에 털림)
-    regime: bool = True                   # 장 분위기 필터
-    weak_index: float = -0.01             # 지수(코스피·코스닥 / 미장 QQQ·SPY) -1% 이하 → 수량 절반
-    bad_index: float = -0.02              # -2% 이하 → 신규 매수 중단
+    regime: bool = True                   # 장 분위기 필터 (유동적: 요즘 지수가 평소 하루에 얼마나 움직이는지 기준)
+    weak_sigma: float = 1.0               # 오늘 하락이 최근 20일 평균 하루 변동폭의 1배 이상 → 수량 절반
+    bad_sigma: float = 2.0                # 2배 이상 → 신규 매수 중단 (예: 평소 ±2.5% 움직이는 장이면 -5% 에서 중단)
+    rebound_ratio: float = 0.5            # 장중 저점에서 하락폭의 절반 넘게 되돌렸으면 한 단계 완화 (미장 QQQ·SPY 분봉 기준)
+    weak_index: float = -0.01             # (지수 과거 데이터를 못 받을 때만) -1% 이하 → 수량 절반
+    bad_index: float = -0.02              # (지수 과거 데이터를 못 받을 때만) -2% 이하 → 신규 매수 중단
     us_index: tuple = ("QQQ", "SPY")
     loss_streak: int = 2                  # 연속 손절 2번이면
     cooldown_min: int = 45                # 45분 쉼 (그 뒤 다시 2% 목표로)

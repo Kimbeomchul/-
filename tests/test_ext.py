@@ -368,3 +368,25 @@ def test_total_seed_target_two_percent(tmp_path):
         kr.realized_today = 25_000                       # 전체 +0.83% → 번 돈 지키기
         bot._update_day("KR", {})
         assert "번 돈" in kr.halted and "번 돈" in us.halted
+
+
+def test_regime_is_relative_to_recent_index_volatility(tmp_path):
+    clock = VirtualClock(at(10, 0))
+    with clock:
+        bot = make_demo_bot(tmp_path / "h", clock, DAY)
+        closes = []
+        x = 1000.0
+        for i in range(21):                                         # 요즘 하루 ±3% 씩 움직이는 거친 장
+            x *= 1.03 if i % 2 else 0.97
+            closes.append(x)
+        bot.m.index_closes = lambda ix, n=21: closes
+        bot.m.index_change = lambda ix: -0.04                       # 오늘 -4%: 평소의 1.3배 → 절반만
+        bot._regime = {}
+        lv, txt = bot.regime("KR")
+        assert lv == "weak" and "평소 하루 ±3.0%" in txt
+        bot.m.index_change = lambda ix: -0.025                      # -2.5%: 이 장에선 보통 → 그대로
+        bot._regime = {}
+        assert bot.regime("KR")[0] == "ok"
+        bot.m.index_change = lambda ix: -0.065                      # -6.5%: 2배 넘음 → 중단
+        bot._regime = {}
+        assert bot.regime("KR")[0] == "bad"
