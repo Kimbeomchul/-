@@ -1,59 +1,166 @@
-"""매매 규칙 설정. 숫자만 바꿔서 조절하세요."""
+"""매매 설정. 숫자만 바꿔서 조절하세요.
+
+자금은 금액을 박아두지 않습니다. 실거래는 계좌의 **원화 잔고 → 국장**, **달러 잔고 → 미장** 으로 쓰고,
+진입 금액·손실 한도·하루 목표는 모두 그 시점 잔고의 % 로 계산합니다.
+(모의투자 --test 는 시작 가상 잔고만 아래 PaperConfig 에서 정함)
+"""
 from dataclasses import dataclass, field
 
 
 @dataclass
-class RiskConfig:
-    capital: int = 3_000_000            # 초기 자금 (원)
-    risk_per_trade: float = 0.01        # 1회 매매 최대 손실 = 자금의 1% (3만원)
-    max_positions: int = 1              # 동시 보유 최대 종목 수 (백테스트상 1종목이 손실폭 최소)
-    max_position_weight: float = 0.40   # 한 종목에 자금의 최대 40%
-    daily_loss_limit: float = 0.03      # 하루 -3% 도달 시 신규 진입 중단
-    min_stop_pct: float = 0.015         # 손절폭 최소 1.5%
-    max_stop_pct: float = 0.03          # 손절폭 최대 3%
-    tp1_r: float = 1.5                  # (tp1_pct 가 0일 때만) 1차 익절 = 손절폭의 1.5배
-    tp2_r: float = 2.5                  # 2차 익절 = 손절폭의 2.5배 (나머지 매도)
-    tp1_pct: float = 0.015              # 1차 익절 = 진입가 +1.5% (0으로 두면 tp1_r 사용)
-    tp1_fraction: float = 0.5           # 1차 익절 때 파는 비율
-    after_tp1_stop: str = "breakeven"   # 1차 익절 후 남은 물량 손절: "breakeven"(본전) / "keep"(원래 손절가 유지)
+class SleeveConfig:
+    """시장 하나(국장 또는 미장)에 대한 자금·위험 규칙."""
+    market: str = "KR"
+    use_pct: float = 1.0                  # 이 통화 잔고 중 봇이 쓸 비율 (1.0 = 전부, 0.5 = 절반만)
+    risk_per_trade: float = 0.01          # 1회 최대 손실 = 운용 자금의 1% ('보통' 위험 등급 기준)
+    max_positions: int = 2                # 동시 보유 최대 종목 수
+    max_open_risk: float = 0.02           # 보유 중인 모든 종목이 동시에 손절돼도 운용 자금의 2% 이내
+    daily_loss_limit: float = 0.02        # (오늘 시작 자금 대비) -2% 도달 → 그날 신규 진입 중단 (손실 최소화)
+    daily_target: float = 0.01            # 하루 목표 +1%
+    target_floor: float = 0.005           # 목표 달성 후 오늘 손익이 +0.5%까지 밀리면 그날 신규 진입 중단 (번 돈 지키기)
+    after_target_size: float = 0.5        # 목표 달성 후 추가 진입은 수량 절반
+    min_stop_pct: float = 0.012           # 손절폭 최소
+    max_stop_pct: float = 0.035           # 손절폭 최대 (넘으면 이 값으로 좁힘)
+    min_tp1_pct: float = 0.012            # 1차 익절은 최소 이만큼 위 (수수료 넘는 수익)
+    default_tp1_pct: float = 0.015        # Claude가 1차 익절가를 안 주면 +1.5%
+    tp1_fraction: float = 0.5             # 1차 익절 때 파는 비율 (나머지는 손절가를 본전으로 올려서 보유)
+    min_reward_r: float = 1.5             # 2차 익절은 최소 손절폭 × 1.5 위
+    max_chase_pct: float = 0.005          # 지정가가 현재가보다 0.5% 넘게 높으면 추격으로 보고 거절
+    stop_limit_slip: float = 0.01         # 서버 손절 주문: 감시가 닿으면 감시가 -1% 지정가로 매도 (사실상 즉시 체결)
+    breakeven_buffer: float = 0.003       # 1차 익절 후 손절가 = 평단 +0.3% (수수료·세금 포함 본전)
+    entry_wait_sec: int = 30              # 지정가 매수 대기 시간 (안 되면 취소)
+    # 위험 등급별 (손실 한도 배수, 한 종목 최대 비중)
+    tiers: dict = field(default_factory=lambda: {
+        "normal": (1.0, 0.40),
+        "high": (0.5, 0.25),
+        "very_high": (0.25, 0.15),
+    })
+
+
+def kr_sleeve() -> SleeveConfig:
+    return SleeveConfig(market="KR")
+
+
+def us_sleeve() -> SleeveConfig:
+    # 미장: 수수료(왕복 약 0.2%)와 호가 차이가 커서 1차 익절을 더 멀리, 손절폭도 넓게 허용 (대신 수량이 줄어듦)
+    return SleeveConfig(
+        market="US", max_positions=2,
+        min_stop_pct=0.02, max_stop_pct=0.07,
+        min_tp1_pct=0.02, default_tp1_pct=0.025,
+        max_chase_pct=0.008, stop_limit_slip=0.02, breakeven_buffer=0.004,
+    )
 
 
 @dataclass
-class UniverseConfig:
-    min_price: int = 2_000              # 동전주 제외
-    max_price: int = 300_000            # 300만원으로 수량 확보 가능한 가격
-    min_avg_value: int = 10_000_000_000 # 20일 평균 거래대금 100억 이상
-    max_prev_change: float = 0.15       # 전일 +15% 넘게 오른 종목 제외 (추격 금지)
-    max_extension: float = 0.15         # 20일선 대비 15% 넘게 뜬 종목 제외
-    watchlist_size: int = 20            # 장전 관심종목 수
+class PaperConfig:
+    """모의투자(--test) 시작 가상 잔고. 실거래에는 쓰지 않음 (실거래는 실제 원화·달러 잔고)."""
+    krw: int = 2_000_000                  # 원화 → 국장
+    usd_in_krw: int = 1_000_000           # 이 금액만큼을 처음 실행할 때 환율로 달러로 바꿔서 시작 → 미장
 
 
 @dataclass
-class TimeConfig:
-    premarket_runs: tuple = ("08:00", "08:30")
-    first_entry: str = "09:30"          # 장 시작 30분은 관망
-    last_entry: str = "14:30"           # 이후 신규 진입 금지
-    swing_decision: str = "15:00"       # 데이트레이딩 정리 vs 스윙 전환 판단
-    force_exit: str = "15:15"           # 스윙 전환 안 된 종목 정리 시한
-    scan_interval_min: int = 30
-    market_open: str = "09:00"
-    market_close: str = "15:30"
+class USFilterConfig:
+    """미장 소형 급등주 안전장치. 조건을 넘는 종목은 거절하거나 '아주 위험' 등급(소액)으로 강제."""
+    min_price: float = 2.0                # $2 미만 동전주 거절
+    min_dollar_volume: float = 5_000_000  # 오늘 거래대금 $5M 미만 거절 (못 팔고 갇힘)
+    max_spread_pct: float = 0.01          # 호가 차이 1% 넘으면 거절
+    risky_spread_pct: float = 0.004       # 0.4% 넘으면 '아주 위험'
+    small_cap: float = 300_000_000        # 시가총액 $3억 미만 = 소형주 → '아주 위험'
+    mid_cap: float = 2_000_000_000        # $20억 미만 → 최소 '위험'
+    hot_change: float = 0.40              # 오늘 +40% 넘게 오른 종목 → '아주 위험'
+    warm_change: float = 0.15             # +15% 넘으면 최소 '위험'
+    max_change: float = 1.50              # +150% 넘게 폭등한 종목은 거절
+    max_very_high_positions: int = 1      # '아주 위험' 종목은 동시에 1개까지
+    no_entry_first_min: int = 15          # 정규장 시작 후 15분은 진입 금지 (갭 출렁임)
+    last_entry_before_close_min: int = 60 # 마감 60분 전부터 신규 진입 금지
+    exit_before_close_min: int = 10       # 마감 10분 전 전부 정리 (미장은 오버나이트 안 함)
+
+
+@dataclass
+class KRTimeConfig:
+    first_entry: str = "09:15"            # 시초가 출렁임 회피
+    last_entry: str = "14:30"
+    closing_review: str = "15:00"         # 남은 종목 정리 vs 스윙 판단
+    force_exit: str = "15:15"             # 스윙 아닌 종목 정리 시한
+
+
+@dataclass
+class ClaudeConfig:
+    # 매 주기 판단: 하루 수십 번 호출되므로 Pro 사용 한도를 덜 쓰고 빠른 Sonnet
+    cycle_model: str = "sonnet"
+    cycle_effort: str = "medium"
+    # 장 시작 전 브리핑(시장당 하루 1번): 깊게 생각하는 Opus. 실패하면 Sonnet 으로 다시 시도
+    brief_model: str = "opus"
+    brief_effort: str = "high"
+    fallback_model: str = "sonnet"
+    interval_min: int = 15                # 판단 주기 (분)
+    cycle_timeout: int = 300              # 이 시간 안에 답이 없으면 이번 주기는 건너뜀
+    brief_timeout: int = 480
+    brief_before_open_min: int = 20       # 장 시작 20분 전 브리핑
+    web_search: bool = True               # 미장 뉴스는 WebSearch 로 확인 (토스 API에 뉴스 없음)
+
+
+@dataclass
+class CodexConfig:
+    """두 번째 의견: OpenAI Codex CLI 가 설치돼 있으면 Claude 와 같은 질문을 동시에 던지고,
+    둘 다 같은 매매를 말할 때만 실행한다 (consensus.py). 설치 안 돼 있으면 Claude 혼자 판단."""
+    enabled: bool = True                  # 설치돼 있으면 사용 (--no-codex 로 끔)
+    model: str = ""                       # 빈 값 = Codex 기본 모델 (ChatGPT 플랜 기본값)
+    effort: str = "medium"                # model_reasoning_effort
+    timeout: int = 300
+    web_search: bool = True               # codex --search
 
 
 @dataclass
 class SwingConfig:
-    market_weak_pct: float = -0.007     # 지수 -0.7% 이하면 '장이 안 좋음'
-    min_pnl_pct: float = -0.005         # 스윙 전환은 손익 -0.5% 이상인 종목만
-    min_close_location: float = 0.5     # 당일 고저 범위의 상단 50% 안에서 마감 중
-    stop_pct: float = 0.03              # 스윙 손절: 진입가 -3% 또는 당일 저가 중 높은 값
-    max_hold_days: int = 5              # 최대 5거래일 보유
+    min_pnl_pct: float = -0.005           # 스윙(국장만)은 손익 -0.5% 이상인 종목만
+    min_close_location: float = 0.5       # 당일 고저 범위의 상단 50% 안
+    stop_pct: float = 0.03                # 스윙 손절: 진입가 -3% 또는 당일 저가 중 높은 값
+    max_hold_days: int = 5
+    market_weak_pct: float = -0.007       # (규칙 엔진용) 지수 -0.7% 이하면 '장이 약함'
+
+
+# ---- 아래는 규칙 엔진(strategy.py)·백테스트용. 봇 실매매 규칙은 위 SleeveConfig 가 우선합니다.
+@dataclass
+class RiskConfig:
+    capital: int = 3_000_000
+    risk_per_trade: float = 0.01
+    max_positions: int = 1
+    max_position_weight: float = 0.40
+    daily_loss_limit: float = 0.03
+    min_stop_pct: float = 0.015
+    max_stop_pct: float = 0.03
+    tp1_r: float = 1.5
+    tp2_r: float = 2.5
+    tp1_pct: float = 0.015
+    tp1_fraction: float = 0.5
+    after_tp1_stop: str = "breakeven"
+
+
+@dataclass
+class UniverseConfig:
+    min_price: int = 2_000
+    max_price: int = 300_000
+    min_avg_value: int = 10_000_000_000
+    max_prev_change: float = 0.15
+    max_extension: float = 0.15
+    watchlist_size: int = 20
 
 
 @dataclass
 class Config:
+    kr: SleeveConfig = field(default_factory=kr_sleeve)
+    us: SleeveConfig = field(default_factory=us_sleeve)
+    us_filter: USFilterConfig = field(default_factory=USFilterConfig)
+    paper: PaperConfig = field(default_factory=PaperConfig)
+    kr_time: KRTimeConfig = field(default_factory=KRTimeConfig)
+    claude: ClaudeConfig = field(default_factory=ClaudeConfig)
+    codex: CodexConfig = field(default_factory=CodexConfig)
+    swing: SwingConfig = field(default_factory=SwingConfig)
+    markets: tuple = ("KR", "US")
+    # 규칙 엔진·백테스트용
     risk: RiskConfig = field(default_factory=RiskConfig)
     universe: UniverseConfig = field(default_factory=UniverseConfig)
-    time: TimeConfig = field(default_factory=TimeConfig)
-    swing: SwingConfig = field(default_factory=SwingConfig)
-    claude_model: str = "sonnet"        # Claude 판단에 쓸 모델 (Pro 한도를 아끼려면 sonnet)
-    claude_timeout: int = 120           # 이 시간 안에 답이 없으면 규칙대로 진행
+
+    def sleeve(self, market: str) -> SleeveConfig:
+        return self.kr if market == "KR" else self.us
