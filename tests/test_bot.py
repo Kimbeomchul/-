@@ -31,7 +31,8 @@ def test_demo_full_day(tmp_path):
     assert "🧠 [국장 장전 브리핑]" in log and "🧠 [국장 판단]" in log and "🧠 [미장 판단]" in log
     assert "사유: 외국인 순매수 1위" in log and "검토했지만 안 산 종목" in log and "📌 [국장 실행 결과]" in log
     assert "🔎 [국장] 데모 판단자에게 판단 요청" in log
-    assert "본전" in log and "아주 위험" in log and "미장 마감 전 정리" in log
+    assert "본전" in log and "아주 위험" in log
+    assert "미장 마감 전 정리" in log or "따라 올리는 손절" in log          # 1차 익절 뒤엔 손절가가 따라 올라감
     assert "[국장 오늘 마감]" in log and "[미장 오늘 마감]" in log           # 장 끝나면 결과 알림
     assert list((home.parent / "minute").glob("*/900001.csv"))               # 국장 분봉 저장
     assert (home / "잔고.txt").exists() and (home / "state.json").exists()

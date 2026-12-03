@@ -291,3 +291,80 @@ def test_kr_candidates_carry_volume_and_flows(tmp_path):
         c = [x for x in bot.candidates("KR") if x["symbol"] == "900001"][0]
     assert "거래대금_억" in c and "거래량_20일평균대비" in c
     assert "외인_최근일_억" in c and "기관_5일_억" in c and any("외인순매수" in t for t in c["tags"])
+
+
+# ------------------------------------------------------------ 승률 보강: 쿨다운 · 장 분위기 · 일정 · 진입 확인 · 전체 2%
+def test_loss_streak_cooldown(tmp_path):
+    from kstock_bot.brackets import Exit
+    from kstock_bot.models import Fill, Position
+    clock = VirtualClock(at(10, 0))
+    with clock:
+        bot = make_demo_bot(tmp_path / "h", clock, DAY)
+        bot.tick(at(9, 59))
+        sl = bot.sleeve("KR")
+        for code in ("900001", "900003"):
+            sl.positions[code] = Position(code, code, 10_000, 10, 9_800, 10_200, 10_400, at(9, 30).isoformat(),
+                                          cost_basis=10_000, market="KR")
+            bot._record_exit("KR", code, Exit("STOP", Fill("SELL", code, 10, 9_800, 0, 98_000, "", "KR")), "손절")
+        ok, why = bot.entry_window("KR", at(10, 1))
+        assert not ok and "연속 손절 2번" in why and "10:45까지" in why
+        assert bot.entry_window("KR", at(10, 46))[0]
+
+
+def test_regime_weak_halves_and_bad_blocks(tmp_path):
+    clock = VirtualClock(at(10, 0))
+    with clock:
+        bot = make_demo_bot(tmp_path / "h", clock, DAY)
+        bot.tick(at(9, 59))
+        bot.m.index_change = lambda ix: -0.012
+        bot._regime = {}
+        p = bot.plan_buy({"symbol": "900001", "limit": bot.m.last_price("900001"),
+                          "stop": bot.m.last_price("900001") * 0.98, "tp1": bot.m.last_price("900001") * 1.04,
+                          "tp2": bot.m.last_price("900001") * 1.06})
+        assert (not p.ok) or (p.tier in ("high", "very_high") and any("장 분위기 약함" in n for n in p.notes))
+        bot.m.index_change = lambda ix: -0.025
+        bot._regime = {}
+        ok, why = bot.entry_window("KR")
+        assert not ok and "장 분위기 나쁨" in why
+
+
+def test_event_blocks_entries(tmp_path):
+    clock = VirtualClock(at(10, 0))
+    with clock:
+        bot = make_demo_bot(tmp_path / "h", clock, DAY)
+        bot.state.brief["KR"] = {"day": "2026-12-03", "events": [{"time": "2026-12-03 10:10", "name": "금통위 금리 발표"}]}
+        ok, why = bot.entry_window("KR", at(10, 0))
+        assert not ok and "금통위 금리 발표 (10:10) 전후 20분" in why
+        assert bot.entry_window("KR", at(10, 40))[0]
+
+
+def test_entry_check_vwap_and_resistance(tmp_path):
+    from kstock_bot.risk import BuyPlan, Quote
+    clock = VirtualClock(at(10, 0))
+    with clock:
+        bot = make_demo_bot(tmp_path / "h", clock, DAY)
+        plan = BuyPlan(True, symbol="X", market="KR", limit=10_000, tp1=10_300)
+        assert "VWAP" in bot._entry_check("KR", Quote(10_000, vwap=10_100), plan)
+        assert "바로 위 저항 당일 고점" in bot._entry_check("KR", Quote(10_000, day_high=10_080), plan)
+        assert bot._entry_check("KR", Quote(10_000, day_high=10_020), plan) == ""     # 고점 바로 밑 = 돌파 시도
+        assert bot._entry_check("KR", Quote(10_000, prev_high=10_250), plan) == ""   # 1차 익절 근처면 괜찮음
+
+
+def test_total_seed_target_two_percent(tmp_path):
+    clock = VirtualClock(at(10, 0))
+    with clock:
+        bot = make_demo_bot(tmp_path / "h", clock, DAY)
+        bot.tick(at(9, 59))
+        kr = bot.sleeve("KR")
+        kr.start_budget = 2_000_000
+        us = bot.sleeve("US")
+        us.start_budget = 1_000_000 / 1400
+        kr.realized_today = 45_000                       # 국장 +2.25% → 전체 +1.5% (아직 목표 아님)
+        bot._update_day("KR", {})
+        assert not kr.target_hit
+        kr.realized_today = 62_000                       # 전체 3,000,000 의 +2.07%
+        bot._update_day("KR", {})
+        assert kr.target_hit and us.target_hit
+        kr.realized_today = 25_000                       # 전체 +0.83% → 번 돈 지키기
+        bot._update_day("KR", {})
+        assert "번 돈" in kr.halted and "번 돈" in us.halted

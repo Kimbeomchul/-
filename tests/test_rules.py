@@ -64,7 +64,8 @@ def test_plan_buy_daily_rules():
     s = SleeveState("KR", start_budget=2_000_000, realized_today=25_000, target_hit=True)
     p = kr_plan({"stop": 9_800}, sleeve=s)
     assert p.ok and any("절반" in n for n in p.notes) and p.qty <= 80
-    s = SleeveState("KR", start_budget=2_000_000, realized_today=5_000, target_hit=True)
+    s = SleeveState("KR", start_budget=2_000_000, realized_today=5_000, target_hit=True,
+                    halted="목표 달성 후 전체 이익이 +0.25% 로 줄어 번 돈 지키기")
     assert "번 돈" in kr_plan({"stop": 9_800}, sleeve=s).reason
 
 
