@@ -123,6 +123,7 @@ def test_status_line_says_what_is_next(tmp_path):
         bot = with_ext(make_demo_bot(tmp_path / "h", clock, DAY))
         txt = bot.status_line()
     assert "봇 정상 동작 중" in txt and "14:30 이후 신규 진입 금지" in txt
+    assert "정규장 마감 15:30 → 애프터마켓 ~20:00 (매수 15:45~19:00, 19:45 정리)" in txt
     assert "미장: 장 닫힘 · 다음 프리마켓 12-03 18:00 (매수는 19:00부터)" in txt
 
 

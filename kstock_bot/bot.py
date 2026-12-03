@@ -983,6 +983,14 @@ class Bot:
         except Exception as ex:
             self.notify.send(f"⚠️ {EXT_NAME[kind]} 판단 준비 오류: {ex}")
 
+    def _after_note(self, mk: str, s: Session) -> str:
+        if mk != "KR" or not self.cfg.ext.kr_aftermarket:
+            return ""
+        if not s.after_close:
+            return " (토스가 오늘 애프터마켓 시간을 안 줌 → 애프터 매매 없음)"
+        start, end, exit_at = self._ext_bounds(mk, "after", s)
+        return f" → 애프터마켓 ~{s.after_close:%H:%M} (매수 {start:%H:%M}~{end:%H:%M}, {exit_at:%H:%M} 정리)"
+
     def status_line(self, now: datetime = None) -> str:
         """조용할 때 '살아 있음 + 다음에 뭘 하는지' 한 줄."""
         now = now or now_kst()
@@ -1002,13 +1010,15 @@ class Bot:
                 nxt = self.next_cycle.get(mk)
                 lines.append(f"{MK_NAME[mk]}: 장중 · " + ("매수 가능" if ok and not sl.halted else
                                                          f"신규 매수 안 함 ({sl.halted or why})")
-                             + (f" · 다음 판단 {nxt:%H:%M}" if nxt and nxt > now else "") + f" · {held} · 마감 {s.close:%H:%M}")
+                             + (f" · 다음 판단 {nxt:%H:%M}" if nxt and nxt > now else "") + f" · {held} · 정규장 마감 {s.close:%H:%M}"
+                             + self._after_note(mk, s))
             elif s:
                 e = self.cfg.ext
                 first = s.pre_open if (mk == "US" and e.us_premarket and s.pre_open and s.pre_open > now) else None
                 nxt_txt = (f"프리마켓 {first:%m-%d %H:%M} (매수는 {first + timedelta(minutes=e.us_first_min):%H:%M}부터) · "
                            if first else "")
-                lines.append(f"{MK_NAME[mk]}: 장 닫힘 · 다음 {nxt_txt}정규장 {s.open:%m-%d %H:%M} · {held}")
+                lines.append(f"{MK_NAME[mk]}: 장 닫힘 · 다음 {nxt_txt}정규장 {s.open:%m-%d %H:%M} · {held}"
+                             + (self._after_note(mk, s) if mk == "KR" else ""))
             else:
                 lines.append(f"{MK_NAME[mk]}: 24시간 안에 장 없음 (휴장) · {held}")
         if self.agent is not None and getattr(self.agent, "cooldown_until", None) and self.agent.cooling(now):
@@ -1211,7 +1221,8 @@ class Bot:
         for mk in self.cfg.markets:
             s = self.clock.session(mk)
             src = self.clock.source.get(mk, "")
-            lines.append(f"{MK_NAME[mk]}: " + (f"다음 장 {s.open:%m-%d %H:%M}~{s.close:%H:%M} ({src})" if s else "24시간 안에 장 없음 (휴장)"))
+            lines.append(f"{MK_NAME[mk]}: " + (f"다음 장 {s.open:%m-%d %H:%M}~{s.close:%H:%M} ({src})" + self._after_note(mk, s)
+                                               if s else "24시간 안에 장 없음 (휴장)"))
         lines.append("자금: 원화 잔고 → 국장, 달러 잔고 → 미장 (진입 금액은 잔고의 % 로 자동 계산)")
         lines.append("🔄 이전 기록에서 이어서 진행 — 계좌 확인 결과:" if resumed else "🆕 첫 실행 — 계좌 확인 결과:")
         lines.append(self.reconcile(adopt))
