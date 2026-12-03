@@ -6,6 +6,7 @@
 
   python -m kstock_bot check               처음 한 번: 토스 키·계좌·미장 시세·Claude·Codex 연결 점검
   python -m kstock_bot status [--test]     잔고·손익 보기 (잔고.txt 내용 출력)
+  python -m kstock_bot log [--test]        실시간 로그를 흘러가는 화면으로 보기 (봇과 다른 창에서, Ctrl+C 로 닫기)
   python -m kstock_bot collect             오늘 국장 1분봉 저장 (봇이 매일 자동 실행)
   python -m kstock_bot backfill --days 250 --top 200
                                            과거 1분봉 받기 (백테스트용)
@@ -169,7 +170,7 @@ def main() -> None:
     _utf8_console()
     _load_env_file()
     ap = argparse.ArgumentParser(description="국장·미장 매매 봇 (판단: Claude + Codex)")
-    ap.add_argument("command", nargs="?", default="run", choices=["run", "check", "status", "collect", "backfill"])
+    ap.add_argument("command", nargs="?", default="run", choices=["run", "check", "status", "log", "collect", "backfill"])
     ap.add_argument("--test", action="store_true", help="모의투자 (가짜돈, 실제 주문 없음)")
     ap.add_argument("--demo", action="store_true", help="키 없이 가짜 데이터로 시연")
     ap.add_argument("--market", choices=["kr", "us", "all"], default="all", help="돌릴 시장")
@@ -200,6 +201,15 @@ def main() -> None:
     if args.command == "status":
         f = home / "잔고.txt"
         print(f.read_text(encoding="utf-8") if f.exists() else f"아직 기록이 없습니다 ({f})")
+        return
+
+    if args.command == "log":
+        from .livelog import follow
+        print("실시간 로그 보기 (새 내용이 생기면 바로 아래에 나옵니다 · Ctrl+C 로 닫기 · 봇은 계속 돔)")
+        try:
+            follow(home)
+        except KeyboardInterrupt:
+            pass
         return
 
     if args.reset:

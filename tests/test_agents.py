@@ -107,15 +107,25 @@ BUY = {"action": "BUY", "symbol": "900001", "limit": 23100, "stop": 22700, "tp1"
 
 def test_both_agree_then_buy_and_tools_are_called(setup, monkeypatch):
     bot, council, server, _ = setup
-    monkeypatch.setenv("FAKE_CLAUDE_ANSWER", json.dumps({"summary": "c", "actions": [BUY]}))
+    monkeypatch.setenv("FAKE_CLAUDE_ANSWER", json.dumps({"summary": "외국인 매수세", "actions": [BUY],
+                                                         "pass": [{"symbol": "900003", "reason": "거래량 부족"}]}))
     monkeypatch.setenv("FAKE_CODEX_ANSWER", json.dumps({"summary": "x", "actions": [dict(BUY, risk="high", limit=23050)]}))
     r = council.cycle("KR", "장중 판단", {"a": 1}, "규칙")
     assert r.ok and r.who == "council"
     assert r.data["actions"] == [{"action": "BUY", "symbol": "900001", "risk": "high", "reason": "Claude: 수급 / Codex: 수급",
                                   "limit": 23050, "stop": 22700, "tp1": 23450, "tp2": 23800}]
     assert r.tools == ["get_account", "get_account"]          # 두 모델 각각 MCP 도구를 실제로 호출
-    log = (bot.home / "claude_판단.txt").read_text(encoding="utf-8")
-    assert "· claude]" in log and "· codex]" in log and "[합의] BUY 900001: 둘 다 매수" in log
+    assert [p.who for p in r.parts] == ["claude", "codex"]
+    bot.log_opinions("KR", "판단", r)                         # 실시간로그.txt 에 모델별 판단 사유
+    log = (bot.home / "실시간로그.txt").read_text(encoding="utf-8-sig")
+    claude = log[log.index("🧠 [국장 판단] Claude"):log.index("🧠 [국장 판단] Codex")]
+    assert "sonnet" in claude and "도구 1회 (get_account)" in claude and "시장 판단: 외국인 매수세" in claude
+    assert "▶ 매수  데모로봇(900001)  지정가 23,100원 · 손절 22,700원(-1.7%)" in claude and "사유: 수급" in claude
+    assert "✋ 검토했지만 안 산 종목:" in claude and "데모반도체(900003): 거래량 부족" in claude
+    assert "위험 위험" in log[log.index("🧠 [국장 판단] Codex"):]          # Codex 는 '위험' 등급 의견
+    assert "🤝 [국장 합의 결과]" in log and "BUY 900001: 둘 다 매수" in log
+    raw = list((bot.home / "claude_기록").glob("*.jsonl"))[0].read_text(encoding="utf-8")
+    assert '"who": "claude"' in raw and '"who": "codex"' in raw  # AI 답 원문도 보관
 
 
 def test_disagreement_means_no_trade(setup, monkeypatch):
@@ -125,6 +135,8 @@ def test_disagreement_means_no_trade(setup, monkeypatch):
     r = council.cycle("KR", "장중 판단", {}, "규칙")
     assert r.ok and r.data["actions"] == [] and "Claude만 매수 의견" in r.notes[0]
     assert bot.apply_cycle("KR", r) == []                     # 봇도 아무것도 안 삼
+    log = (bot.home / "실시간로그.txt").read_text(encoding="utf-8-sig")
+    assert "Claude만 매수 의견 → 보류" in log and "▶ 매매 제안 없음" in log and "이번엔 매매 없음" in log
 
 
 def test_codex_limit_pauses_codex_and_blocks_new_trades(setup, monkeypatch):
@@ -149,6 +161,8 @@ def test_claude_limit_sets_cooldown(setup, monkeypatch):
     bot.agent = council
     bot.apply_cycle("KR", r)
     assert bot.state.claude_cooldown_until.startswith("2026-12-03T15:00")
+    log = (bot.home / "실시간로그.txt").read_text(encoding="utf-8-sig")
+    assert "❌ 답 없음: Claude usage limit reached" in log and "판단 쉼" in log
 
 
 def test_old_claude_cli_falls_back_to_basic_flags(setup, monkeypatch):
