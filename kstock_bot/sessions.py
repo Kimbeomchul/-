@@ -23,6 +23,8 @@ class Session:
     open: datetime      # 한국시간 (timezone 없는 datetime)
     close: datetime
     pre_open: Optional[datetime] = None      # 미장 프리마켓 시작 (끝은 정규장 시작)
+    day_open: Optional[datetime] = None      # 미장 데이마켓 (토스, 한국 낮)
+    day_close: Optional[datetime] = None
     after_close: Optional[datetime] = None   # 국장 애프터마켓 끝 (시작은 정규장 끝, 넥스트레이드)
 
     def is_open(self, now: datetime) -> bool:
@@ -48,7 +50,9 @@ def parse_calendar(market: str, d: dict) -> List[Session]:
         reg = src.get("regularMarket")
         if reg and reg.get("startTime") and reg.get("endTime"):
             s = Session(market, day.get("date", ""), _kst(reg["startTime"]), _kst(reg["endTime"]))
-            pre, aft = src.get("preMarket") or {}, src.get("afterMarket") or {}
+            pre, aft, dm = src.get("preMarket") or {}, src.get("afterMarket") or {}, src.get("dayMarket") or {}
+            if market == "US" and dm.get("startTime") and dm.get("endTime"):
+                s.day_open, s.day_close = _kst(dm["startTime"]), _kst(dm["endTime"])
             if market == "US" and pre.get("startTime"):
                 s.pre_open = _kst(pre["startTime"])
             if market == "KR" and aft.get("endTime"):
@@ -81,7 +85,8 @@ def fallback_sessions(market: str, now: datetime) -> List[Session]:
             h = 22 if _us_dst(d) else 23
             o = datetime.combine(d, datetime.min.time()).replace(hour=h, minute=30)
             out.append(Session("US", d.isoformat(), o, o + timedelta(hours=6, minutes=30),
-                               pre_open=o - timedelta(hours=5, minutes=30)))
+                               pre_open=o - timedelta(hours=5, minutes=30),
+                               day_open=o - timedelta(hours=13, minutes=30), day_close=o - timedelta(hours=6)))
     return out
 
 
@@ -129,6 +134,8 @@ class SessionClock:
         """정규장 밖 거래 시간이면 ("pre" 또는 "after", 그날 세션). 미장 프리마켓 / 국장 애프터마켓만."""
         now = now or now_kst()
         for s in self._sessions(market, now):
+            if market == "US" and s.day_open and s.day_close and s.day_open <= now < s.day_close:
+                return "day", s
             if market == "US" and s.pre_open and s.pre_open <= now < s.open:
                 return "pre", s
             if market == "KR" and s.after_close and s.close <= now < s.after_close:

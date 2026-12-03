@@ -32,7 +32,7 @@ from .sessions import Session, SessionClock, local_today
 from .strategy import swing_decision
 
 MK_NAME = {"KR": "국장", "US": "미장"}
-EXT_NAME = {"pre": "프리마켓", "after": "애프터마켓"}
+EXT_NAME = {"day": "데이마켓", "pre": "프리마켓", "after": "애프터마켓"}
 KIND_NAME = {"TP1": "1차 익절", "TP2": "2차 익절", "STOP": "손절", "EXIT": "정리"}
 
 
@@ -122,18 +122,21 @@ class Bot:
     def ext_now(self, market: str, now: datetime = None):
         """미장 프리마켓 / 국장 애프터마켓 시간이고 켜져 있으면 ("pre"|"after", 세션)."""
         e = self.cfg.ext
-        if (market == "US" and not e.us_premarket) or (market == "KR" and not e.kr_aftermarket):
-            return None
         try:
-            return self.clock.ext_now(market, now)
+            r = self.clock.ext_now(market, now)
         except Exception:
             return None
+        on = {"day": e.us_daymarket, "pre": e.us_premarket, "after": e.kr_aftermarket}
+        return r if r and on.get(r[0]) else None
 
     def _ext_positions(self, market: str) -> List[Position]:
         return [p for p in self.sleeve(market).positions.values() if p.session]
 
     def _ext_bounds(self, market: str, kind: str, s: Session) -> tuple:
         e = self.cfg.ext
+        if kind == "day":
+            return (s.day_open + timedelta(minutes=e.day_first_min),
+                    s.day_close - timedelta(minutes=e.day_stop_before_end_min), None)
         if kind == "pre":
             return (s.pre_open + timedelta(minutes=e.us_first_min), s.open - timedelta(minutes=e.us_stop_before_open_min),
                     None)
@@ -188,7 +191,10 @@ class Bot:
             pass
         try:
             d = self.m.daily(symbol, 3) if hasattr(self.m, "daily") else []
-            if d and d[-1].ts.date().isoformat() >= local_today(mk):     # 오늘 봉이 있을 때만
+            ext0 = None if self.clock.open_now(mk) else self.ext_now(mk)
+            if d and ext0 and ext0[0] == "day":                          # 데이마켓: 전날 정규장 거래대금 (밤에 팔 수 있나)
+                q.dollar_volume = d[-1].volume * d[-1].close
+            elif d and d[-1].ts.date().isoformat() >= local_today(mk):   # 오늘 봉이 있을 때만
                 q.dollar_volume = d[-1].volume * price
             else:                                                       # 없으면 오늘 1분봉 합계
                 s = self.clock.open_now(mk)
@@ -256,8 +262,11 @@ class Bot:
         if ext:                           # 정규장 밖: 무조건 '아주 위험' 크기, 미장은 프리마켓 기준 거래대금·호가
             e = self.cfg.ext
             req = dict(req, risk="very_high")
-            uf = dataclasses.replace(uf, min_dollar_volume=e.us_min_dollar_volume,
-                                     max_spread_pct=e.us_max_spread_pct)
+            if ext[0] == "day":
+                uf = dataclasses.replace(uf, max_spread_pct=e.day_max_spread_pct)
+            else:
+                uf = dataclasses.replace(uf, min_dollar_volume=e.us_min_dollar_volume,
+                                         max_spread_pct=e.us_max_spread_pct)
         plan = plan_buy(req, q, sleeve, scfg, uf, budget, cash, prices, self.fee(mk), self.entry_window(mk, now))
         if ext and plan.ok:
             plan.notes = [n for n in plan.notes if not n.startswith("위험 등급")] + \
@@ -284,6 +293,9 @@ class Bot:
                   f"지정가만" + (f", 프리마켓 거래대금 ${e.us_min_dollar_volume / 1e6:.0f}M 미만·호가차이 "
                                  f"{e.us_max_spread_pct:.1%} 초과 거절, 산 종목은 정규장까지 이어서 관리"
                                  if ext[0] == "pre" else
+                                 f", 데이마켓 호가차이 {e.day_max_spread_pct:.1%} 초과·전날 정규장 거래대금 $5M 미만 거절, "
+                                 f"오늘 밤 프리장·정규장에 오를 종목만, 산 종목은 밤까지 이어서 관리"
+                                 if ext[0] == "day" else
                                  ", 서버 자동손절이 정규장에서만 돼서 봇이 직접 감시해 지정가로 매도, 19:45 전량 정리"))
         return t
 
@@ -500,7 +512,7 @@ class Bot:
                 self.notify.send(f"(판단 기록 실패: {e})", push=False)
         notes = getattr(res, "notes", None)
         if notes:
-            self.notify.send(f"🤝 [{MK_NAME[market]} 합의 결과] 둘이 같은 매매를 말할 때만 실행\n"
+            self.notify.send(f"🤝 [{MK_NAME[market]} Codex 심사 결과] 승인된 매수만 실행\n"
                              + "\n".join("• " + n for n in notes), push=False)
 
     # ================================================================ Claude 답 실행
@@ -621,6 +633,9 @@ class Bot:
         self.notify.send(f"{icon} [{MK_NAME[market]} {KIND_NAME.get(ex.kind, ex.kind)}] {name}({code}) "
                          f"{ex.fill.qty}주 × {fmt(market, ex.fill.price)} → 손익 {money(ex.fill.currency, pnl, True)}"
                          + (f"\n{label}" if label else ""))
+        if code not in sleeve.positions and (pnl > 0 or ex.kind in ("TP1", "TP2")) and not sleeve.halted:
+            self.next_cycle[market] = now_kst()              # 단타: 익절로 끝나면 바로 다음 종목 발굴
+            self.notify.send(f"🔁 [{MK_NAME[market]}] {name} 익절로 정리 → 다음 확인 때 바로 새 종목 찾기", push=False)
         return pnl
 
     def _handle_exits(self, market: str, code: str, exits: List[Exit]) -> bool:
@@ -821,7 +836,8 @@ class Bot:
         """이전 세션에서 남은 당일 포지션(봇이 꺼져 있었던 경우 등) / 기한 지난 스윙 정리."""
         for code, p in list(self.sleeve(market).positions.items()):
             opened = parse_stamp(p.opened)
-            old = opened is not None and opened < (s.pre_open or s.open) - timedelta(hours=1)   # 프리마켓 매수는 그날 것
+            first = min(t for t in (s.day_open, s.pre_open, s.open) if t)            # 데이·프리마켓 매수는 그날 것
+            old = opened is not None and opened < first - timedelta(hours=1)
             if p.mode == "DAY" and old:
                 self.exit_position(market, code, "이전 장에서 남은 당일 포지션 정리")
             elif p.mode == "SWING" and p.swing_days >= self.cfg.swing.max_hold_days:
@@ -939,7 +955,7 @@ class Bot:
         """미장 프리마켓 / 국장 애프터마켓: 한 종목씩, Opus 로 깊게 판단."""
         sl, e = self.sleeve(mk), self.cfg.ext
         if sl.day != s.day:
-            self._new_day(mk, s, "프리마켓부터 · " if kind == "pre" else "")
+            self._new_day(mk, s, {"pre": "프리마켓부터 · ", "day": "데이마켓부터 · "}.get(kind, ""))
         if self._once(f"{mk}-{s.day}-{kind}-start"):
             start, end, exit_at = self._ext_bounds(mk, kind, s)
             self.notify.send(f"🌙 [{MK_NAME[mk]} {EXT_NAME[kind]}] 시작 · 진입 {start:%H:%M}~{end:%H:%M} · 한 번에 1종목, 소액"
@@ -1014,9 +1030,11 @@ class Bot:
                              + self._after_note(mk, s))
             elif s:
                 e = self.cfg.ext
-                first = s.pre_open if (mk == "US" and e.us_premarket and s.pre_open and s.pre_open > now) else None
-                nxt_txt = (f"프리마켓 {first:%m-%d %H:%M} (매수는 {first + timedelta(minutes=e.us_first_min):%H:%M}부터) · "
-                           if first else "")
+                nxt_txt = ""
+                if mk == "US" and e.us_daymarket and s.day_open and s.day_open > now:
+                    nxt_txt = f"데이마켓 {s.day_open:%m-%d %H:%M} (매수는 {s.day_open + timedelta(minutes=e.day_first_min):%H:%M}부터) · "
+                elif mk == "US" and e.us_premarket and s.pre_open and s.pre_open > now:
+                    nxt_txt = f"프리마켓 {s.pre_open:%m-%d %H:%M} (매수는 {s.pre_open + timedelta(minutes=e.us_first_min):%H:%M}부터) · "
                 lines.append(f"{MK_NAME[mk]}: 장 닫힘 · 다음 {nxt_txt}정규장 {s.open:%m-%d %H:%M} · {held}"
                              + (self._after_note(mk, s) if mk == "KR" else ""))
             else:

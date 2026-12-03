@@ -24,6 +24,8 @@ def with_ext(bot):
             o = datetime.fromisoformat(t["regularMarket"]["startTime"][:19])
             t["preMarket"] = {"startTime": (o - timedelta(hours=5, minutes=30)).isoformat() + "+09:00",
                               "endTime": o.isoformat() + "+09:00"}
+            t["dayMarket"] = {"startTime": (o - timedelta(hours=13, minutes=30)).isoformat() + "+09:00",
+                              "endTime": (o - timedelta(hours=6)).isoformat() + "+09:00"}
         else:
             c = t["integrated"]["regularMarket"]["endTime"]
             t["integrated"]["afterMarket"] = {"startTime": c, "endTime": f"{DAY.isoformat()}T20:00:00+09:00"}
@@ -124,7 +126,7 @@ def test_status_line_says_what_is_next(tmp_path):
         txt = bot.status_line()
     assert "봇 정상 동작 중" in txt and "14:30 이후 신규 진입 금지" in txt
     assert "정규장 마감 15:30 → 애프터마켓 ~20:00 (매수 15:45~19:00, 19:45 정리)" in txt
-    assert "미장: 장 닫힘 · 다음 프리마켓 12-03 18:00 (매수는 19:00부터)" in txt
+    assert "미장: 데이마켓 중 · 매수 가능" in txt
 
 
 def test_deep_prompt_and_models(tmp_path):
@@ -132,3 +134,21 @@ def test_deep_prompt_and_models(tmp_path):
     p = c.cycle_prompt("US", "프리마켓 판단", {}, "규칙", False, deep="pre")
     assert "정규장 밖 (미장 프리마켓)" in p and "유상증자" in p and "갭" in p
     assert "effort=\"high\"" in " ".join(c.codex.command(tmp_path / "o", "high"))
+
+
+def test_us_daymarket_buys_and_keeps_into_night(tmp_path):
+    clock = VirtualClock(at(10, 10))
+    with clock:
+        bot = with_ext(make_demo_bot(tmp_path / "h", clock, DAY))
+        assert bot.ext_now("US")[0] == "day"
+        assert "10:30부터" in bot.entry_window("US")[1]
+        clock.t = at(11, 0)
+        res = buy(bot, "US", "DMOA", clock.t)                      # 거래대금은 전날 정규장 기준
+        p = bot.sleeve("US").positions["DMOA"]
+        assert p.session == "day" and p.risk == "very_high", res
+        assert "한 번에 1종목" in bot.entry_window("US")[1]
+        clock.t = at(18, 30)                                       # 프리마켓으로 넘어가도 1종목 제한 유지
+        assert bot.ext_now("US")[0] == "pre" and not bot.entry_window("US")[0]
+        s = bot.clock.session("US")
+        bot._leftovers("US", s, s.open + timedelta(minutes=1))     # 정규장 시작: 낮에 산 것도 그날 것
+        assert "DMOA" in bot.sleeve("US").positions

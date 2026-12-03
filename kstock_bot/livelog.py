@@ -198,6 +198,20 @@ def opinion_block(market: str, kind: str, r, name: Callable[[str], str]) -> str:
         if d.get("avoid"):
             out.append("피할 것: " + " / ".join(str(x) for x in d["avoid"][:10]))
         return "\n".join(out)
+    if "reviews" in d:                                          # Codex 심사
+        out[0] = out[0].replace(f" {kind}]", " 매수안 심사]")
+        if d.get("summary"):
+            out.append(f"심사 의견: {d['summary']}")
+        for rv in [x for x in d.get("reviews") or [] if isinstance(x, dict)]:
+            sym = str(rv.get("symbol", ""))
+            nm = name(sym)
+            ok = str(rv.get("approve")).lower() in ("true", "1", "yes", "승인")
+            fix = [f"{k} {_px(market, rv[k])}" for k in ("limit", "stop", "tp1", "tp2") if _f(rv.get(k))]
+            out.append(f"{'✅ 승인' if ok else '❌ 거절'}  {nm + '(' + sym + ')' if nm != sym else sym}"
+                       + (f"  수정: {' · '.join(fix)}" if fix and ok else ""))
+            if rv.get("reason"):
+                out.append(f"  사유: {rv['reason']}")
+        return "\n".join(out)
     if d.get("summary"):
         out.append(f"시장 판단: {d['summary']}")
     acts = [a for a in d.get("actions") or [] if isinstance(a, dict)]

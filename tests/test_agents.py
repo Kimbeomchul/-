@@ -105,38 +105,53 @@ BUY = {"action": "BUY", "symbol": "900001", "limit": 23100, "stop": 22700, "tp1"
        "risk": "normal", "reason": "수급"}
 
 
-def test_both_agree_then_buy_and_tools_are_called(setup, monkeypatch):
+def test_claude_finds_codex_approves_then_buy(setup, monkeypatch):
     bot, council, server, _ = setup
     monkeypatch.setenv("FAKE_CLAUDE_ANSWER", json.dumps({"summary": "외국인 매수세", "actions": [BUY],
                                                          "pass": [{"symbol": "900003", "reason": "거래량 부족"}]}))
-    monkeypatch.setenv("FAKE_CODEX_ANSWER", json.dumps({"summary": "x", "actions": [dict(BUY, risk="high", limit=23050)]}))
+    monkeypatch.setenv("FAKE_CODEX_ANSWER", json.dumps({"summary": "근거 확인", "reviews": [
+        {"symbol": "900001", "action": "BUY", "approve": True, "reason": "수급 확인", "stop": 22800, "risk": "high"}]}))
     r = council.cycle("KR", "장중 판단", {"a": 1}, "규칙")
     assert r.ok and r.who == "council"
-    assert r.data["actions"] == [{"action": "BUY", "symbol": "900001", "risk": "high", "reason": "Claude: 수급 / Codex: 수급",
-                                  "limit": 23050, "stop": 22700, "tp1": 23450, "tp2": 23800}]
+    assert r.data["actions"] == [{"action": "BUY", "symbol": "900001", "risk": "high",
+                                  "reason": "Claude: 수급 / Codex 승인: 수급 확인",
+                                  "limit": 23100, "stop": 22800, "tp1": 23450, "tp2": 23800}]
     assert r.tools == ["get_account", "get_account"]          # 두 모델 각각 MCP 도구를 실제로 호출
     assert [p.who for p in r.parts] == ["claude", "codex"]
-    bot.log_opinions("KR", "판단", r)                         # 실시간로그.txt 에 모델별 판단 사유
+    bot.log_opinions("KR", "판단", r)                         # 실시간로그.txt 에 판단·심사 사유
     log = (bot.home / "실시간로그.txt").read_text(encoding="utf-8-sig")
-    claude = log[log.index("🧠 [국장 판단] Claude"):log.index("🧠 [국장 판단] Codex")]
+    claude = log[log.index("🧠 [국장 판단] Claude"):log.index("🧠 [국장 매수안 심사] Codex")]
     assert "sonnet" in claude and "도구 1회 (get_account)" in claude and "시장 판단: 외국인 매수세" in claude
     assert "▶ 매수  데모로봇(900001)  지정가 23,100원 · 손절 22,700원(-1.7%)" in claude and "사유: 수급" in claude
     assert "✋ 검토했지만 안 산 종목:" in claude and "데모반도체(900003): 거래량 부족" in claude
-    assert "위험 위험" in log[log.index("🧠 [국장 판단] Codex"):]          # Codex 는 '위험' 등급 의견
-    assert "🤝 [국장 합의 결과]" in log and "BUY 900001: 둘 다 매수" in log
+    codex = log[log.index("🧠 [국장 매수안 심사] Codex"):]
+    assert "✅ 승인  데모로봇(900001)  수정: stop 22,800원" in codex and "사유: 수급 확인" in codex
+    assert "🤝 [국장 Codex 심사 결과]" in log and "BUY 900001: Codex 승인 ✅" in log
     raw = list((bot.home / "claude_기록").glob("*.jsonl"))[0].read_text(encoding="utf-8")
-    assert '"who": "claude"' in raw and '"who": "codex"' in raw  # AI 답 원문도 보관
+    assert '"who": "claude"' in raw and '"who": "codex"' in raw and '"kind": "심사"' in raw
 
 
-def test_disagreement_means_no_trade(setup, monkeypatch):
+def test_codex_rejects_means_no_buy_but_sells_go_through(setup, monkeypatch):
     bot, council, *_ = setup
-    monkeypatch.setenv("FAKE_CLAUDE_ANSWER", json.dumps({"summary": "c", "actions": [BUY]}))
-    monkeypatch.setenv("FAKE_CODEX_ANSWER", json.dumps({"summary": "x", "actions": []}))
+    monkeypatch.setenv("FAKE_CLAUDE_ANSWER", json.dumps({"summary": "c", "actions": [
+        BUY, {"action": "SELL", "symbol": "900002", "reason": "추세 꺾임"}]}))
+    monkeypatch.setenv("FAKE_CODEX_ANSWER", json.dumps({"summary": "x", "reviews": [
+        {"symbol": "900001", "action": "BUY", "approve": False, "reason": "대형주라 하루 1%도 안 움직임"}]}))
     r = council.cycle("KR", "장중 판단", {}, "규칙")
-    assert r.ok and r.data["actions"] == [] and "Claude만 매수 의견" in r.notes[0]
-    assert bot.apply_cycle("KR", r) == []                     # 봇도 아무것도 안 삼
+    assert r.ok and r.data["actions"] == [{"action": "SELL", "symbol": "900002", "reason": "추세 꺾임"}]
+    assert "Codex 거절 → 보류 (대형주라" in r.notes[0]
+    res = bot.apply_cycle("KR", r)
+    assert res == ["매도 데모전자(900002): 보유 안 함"]                 # 매도는 Claude 판단대로 바로 (심사 없음)
     log = (bot.home / "실시간로그.txt").read_text(encoding="utf-8-sig")
-    assert "Claude만 매수 의견 → 보류" in log and "▶ 매매 제안 없음" in log and "이번엔 매매 없음" in log
+    assert "❌ 거절  데모로봇(900001)" in log and "Codex 거절 → 보류" in log
+
+
+def test_no_buy_means_codex_not_called(setup, monkeypatch):
+    bot, council, server, _ = setup
+    monkeypatch.setenv("FAKE_CLAUDE_ANSWER", json.dumps({"summary": "c", "actions": []}))
+    monkeypatch.setenv("FAKE_CODEX_MODE", "limit")             # 불리면 한도 걸림 → 안 불려야 함
+    r = council.cycle("KR", "장중 판단", {}, "규칙")
+    assert r.ok and r.parts == [r] and not council.codex.cooling()
 
 
 def test_codex_limit_pauses_codex_and_blocks_new_trades(setup, monkeypatch):
@@ -146,11 +161,10 @@ def test_codex_limit_pauses_codex_and_blocks_new_trades(setup, monkeypatch):
     monkeypatch.setenv("FAKE_CODEX_MODE", "limit")
     r = council.cycle("KR", "장중 판단", {}, "규칙")
     assert council.codex.cooling() and council.codex.cooldown_until.hour == 12
-    assert r.data["actions"] == [{"action": "ADJUST", "symbol": "900002", "stop": 60000,
-                                  "reason": "(Claude 단독, 손절가 상향만) "}]
-    assert "Codex 응답 없음" in r.notes[0]
+    assert r.data["actions"] == [{"action": "ADJUST", "symbol": "900002", "stop": 60000}]
+    assert "Codex 심사 응답 없음" in r.notes[0]
     r2 = council.cycle("KR", "장중 판단", {}, "규칙")          # 쉬는 동안은 Codex 를 부르지 않음
-    assert "사용 한도로" in r2.notes[0]
+    assert "사용 한도로" in r2.notes[0] and "보류" in r2.notes[0]
 
 
 def test_claude_limit_sets_cooldown(setup, monkeypatch):
