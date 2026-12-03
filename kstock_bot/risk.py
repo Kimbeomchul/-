@@ -362,6 +362,19 @@ def plan_adjust(pos: Position, req: dict, price: float) -> tuple:
     """손절가는 올리기만, 2차 익절가는 현재가 위로만. ({바꿀 값}, 메모)"""
     changes, notes = {}, []
     stop = _num(req.get("stop"))
+    if stop and not pos.tp1_done and pos.mode == "DAY":
+        # 1차 익절 전: 작은 흔들림에 털리지 않게 손절가 유지. 손절폭(1R)만큼 오른 뒤에만 본전까지 허용
+        r = pos.entry - pos.stop
+        breakeven = ceil_px(pos.market, pos.entry * 1.003)
+        if pos.stop >= pos.entry:
+            notes.append("1차 익절 전: 이미 본전 이상이라 더 올리지 않음 (1차 익절 뒤엔 봇이 분봉 저점 따라 올림)")
+            stop = None
+        elif r <= 0 or price < pos.entry + r:
+            notes.append(f"1차 익절 전: 손절폭만큼(+{r / pos.entry:.1%}) 오르기 전엔 손절가 유지 — 작은 흔들림에 털림 방지")
+            stop = None
+        elif stop > breakeven:
+            notes.append("1차 익절 전엔 본전까지만 올림")
+            stop = breakeven
     if stop:
         if stop <= pos.stop:
             notes.append("손절가는 올리기만 가능 (내리면 손실이 커짐)")

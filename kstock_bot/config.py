@@ -13,8 +13,8 @@ class SleeveConfig:
     market: str = "KR"
     use_pct: float = 1.0                  # 이 통화 잔고 중 봇이 쓸 비율 (1.0 = 전부, 0.5 = 절반만)
     risk_per_trade: float = 0.01          # 1회 최대 손실 = 운용 자금의 1% ('보통' 위험 등급 기준)
-    max_positions: int = 2                # 동시 보유 최대 종목 수
-    max_open_risk: float = 0.02           # 보유 중인 모든 종목이 동시에 손절돼도 운용 자금의 2% 이내
+    max_positions: int = 4                # 동시 보유 최대 종목 수
+    max_open_risk: float = 0.025          # 보유 중인 모든 종목이 동시에 손절돼도 운용 자금의 2.5% 이내
     daily_loss_limit: float = 0.02        # (오늘 시작 자금 대비) -2% 도달 → 그날 신규 진입 중단 (손실 최소화)
     daily_target: float = 0.02            # 하루 목표 +2% (전체 시드 = 원화+달러 합산 기준)
     target_floor: float = 0.01            # 목표 달성 후 전체 손익이 +1%까지 밀리면 그날 신규 진입 중단 (번 돈 지키기)
@@ -46,7 +46,7 @@ def kr_sleeve() -> SleeveConfig:
 def us_sleeve() -> SleeveConfig:
     # 미장: 수수료(왕복 약 0.2%)와 호가 차이가 커서 1차 익절을 더 멀리, 손절폭도 넓게 허용 (대신 수량이 줄어듦)
     return SleeveConfig(
-        market="US", max_positions=2,
+        market="US", max_positions=4,
         min_stop_pct=0.02, max_stop_pct=0.07,
         min_tp1_pct=0.02, default_tp1_pct=0.025,
         max_chase_pct=0.012, stop_limit_slip=0.02, breakeven_buffer=0.004,

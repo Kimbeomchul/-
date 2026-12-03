@@ -100,11 +100,22 @@ def test_keep_positions_do_not_block_new_entries():
 
 
 def test_plan_adjust_only_raises_stop():
-    p = Position("005930", "삼성", 10_000, 10, 9_800, 10_200, 10_400, "")
+    p = Position("005930", "삼성", 10_000, 10, 9_800, 10_200, 10_400, "", tp1_done=True)
     ch, notes = plan_adjust(p, {"stop": 9_700}, 10_100)
     assert ch == {} and "올리기만" in notes[0]
     ch, _ = plan_adjust(p, {"stop": 9_950, "tp2": 10_600}, 10_100)
     assert ch == {"stop": 9_950, "tp2": 10_600}
+
+
+def test_plan_adjust_before_tp1_keeps_stop_until_one_r():
+    p = Position("SNDK", "샌디스크", 101.59, 6, 99.40, 104.0, 106.0, "", market="US")
+    ch, notes = plan_adjust(p, {"stop": 101.15}, 101.9)         # 어제 샌디스크: 1R 오르기 전 바짝 올림 → 막음
+    assert ch == {} and "손절가 유지" in notes[0]
+    ch, notes = plan_adjust(p, {"stop": 103.5}, 104.2)          # 1R(+2.19) 넘게 오름 → 본전까지만
+    assert ch == {"stop": 101.90} and "본전까지만" in notes[0]
+    p.stop = 101.90
+    ch, notes = plan_adjust(p, {"stop": 103.0}, 104.5)
+    assert ch == {} and "이미 본전" in notes[0]
 
 
 def test_brackets():
