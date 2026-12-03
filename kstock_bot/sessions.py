@@ -22,6 +22,8 @@ class Session:
     day: str            # 시장 현지 거래일 (YYYY-MM-DD)
     open: datetime      # 한국시간 (timezone 없는 datetime)
     close: datetime
+    pre_open: Optional[datetime] = None      # 미장 프리마켓 시작 (끝은 정규장 시작)
+    after_close: Optional[datetime] = None   # 국장 애프터마켓 끝 (시작은 정규장 끝, 넥스트레이드)
 
     def is_open(self, now: datetime) -> bool:
         return self.open <= now < self.close
@@ -42,12 +44,16 @@ def parse_calendar(market: str, d: dict) -> List[Session]:
     out = []
     for key in ("previousBusinessDay", "today", "nextBusinessDay"):
         day = d.get(key) or {}
-        if market == "KR":
-            reg = (day.get("integrated") or {}).get("regularMarket")
-        else:
-            reg = day.get("regularMarket")
+        src = (day.get("integrated") or {}) if market == "KR" else day
+        reg = src.get("regularMarket")
         if reg and reg.get("startTime") and reg.get("endTime"):
-            out.append(Session(market, day.get("date", ""), _kst(reg["startTime"]), _kst(reg["endTime"])))
+            s = Session(market, day.get("date", ""), _kst(reg["startTime"]), _kst(reg["endTime"]))
+            pre, aft = src.get("preMarket") or {}, src.get("afterMarket") or {}
+            if market == "US" and pre.get("startTime"):
+                s.pre_open = _kst(pre["startTime"])
+            if market == "KR" and aft.get("endTime"):
+                s.after_close = _kst(aft["endTime"])
+            out.append(s)
     return sorted(out, key=lambda s: s.open)
 
 
@@ -69,11 +75,13 @@ def fallback_sessions(market: str, now: datetime) -> List[Session]:
             if d.isoformat() in KR_HOLIDAYS:
                 continue
             base = datetime.combine(d, datetime.min.time())
-            out.append(Session("KR", d.isoformat(), base.replace(hour=9), base.replace(hour=15, minute=30)))
+            out.append(Session("KR", d.isoformat(), base.replace(hour=9), base.replace(hour=15, minute=30),
+                               after_close=base.replace(hour=20)))
         else:
             h = 22 if _us_dst(d) else 23
             o = datetime.combine(d, datetime.min.time()).replace(hour=h, minute=30)
-            out.append(Session("US", d.isoformat(), o, o + timedelta(hours=6, minutes=30)))
+            out.append(Session("US", d.isoformat(), o, o + timedelta(hours=6, minutes=30),
+                               pre_open=o - timedelta(hours=5, minutes=30)))
     return out
 
 
@@ -115,6 +123,16 @@ class SessionClock:
         for s in self._sessions(market, now):
             if s.close > now and s.open - now < timedelta(hours=24):
                 return s
+        return None
+
+    def ext_now(self, market: str, now: datetime = None):
+        """정규장 밖 거래 시간이면 ("pre" 또는 "after", 그날 세션). 미장 프리마켓 / 국장 애프터마켓만."""
+        now = now or now_kst()
+        for s in self._sessions(market, now):
+            if market == "US" and s.pre_open and s.pre_open <= now < s.open:
+                return "pre", s
+            if market == "KR" and s.after_close and s.close <= now < s.after_close:
+                return "after", s
         return None
 
     def open_now(self, market: str, now: datetime = None) -> Optional[Session]:

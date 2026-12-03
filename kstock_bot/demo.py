@@ -71,7 +71,7 @@ class DemoAgent:
         return AgentResult(True, data={"plan": f"(데모) {market} 오늘은 수급 좋은 종목 눌림만 노림", "watch": watch,
                                        "avoid": []}, model="demo", who="demo")
 
-    def cycle(self, market, phase, snapshot, rules, closing=False) -> AgentResult:
+    def cycle(self, market, phase, snapshot, rules, closing=False, deep=None) -> AgentResult:
         self.calls.append((now_kst(), market, closing))
         acc = snapshot.get("account") or {}
         held = {p["symbol"] for p in acc.get("positions", [])}

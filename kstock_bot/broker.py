@@ -117,10 +117,12 @@ class PaperBroker:
         self._save()
         return Fill("SELL", code, qty, price, cost, net, "", mk)
 
-    def sell(self, code: str, qty: int, wait_sec: int = 30) -> Optional[Fill]:
-        """시장가 매도: 현재가에서 슬리피지만큼 불리하게."""
+    def sell(self, code: str, qty: int, wait_sec: int = 30, limit: float = None) -> Optional[Fill]:
+        """시장가 매도: 현재가에서 슬리피지만큼 불리하게. limit 이 있으면 지정가 (현재가가 그 아래면 안 팔림)."""
         mk = market_of(code)
         now = self.m.last_price(code)
+        if limit:
+            return self._sell_at(code, qty, max(floor_px(mk, now * (1 - SLIPPAGE[mk])), limit)) if now >= limit else None
         return self._sell_at(code, qty, floor_px(mk, now * (1 - SLIPPAGE[mk])))
 
     # ------------------------------------------------------------ 자동 손절·익절 흉내

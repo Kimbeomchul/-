@@ -1,0 +1,133 @@
+"""미장 프리마켓 · 국장 애프터마켓: 한 번에 1종목, '아주 위험' 크기, 지정가 매도, 애프터 19:45 정리, 상태 줄."""
+from datetime import datetime, time, timedelta
+
+from kstock_bot.agent import AgentResult, Council
+from kstock_bot.config import Config
+from kstock_bot.demo import VirtualClock, make_demo_bot
+from kstock_bot.sessions import parse_calendar
+
+DAY = datetime(2026, 12, 3).date()
+
+
+def at(h, m=0, day=DAY):
+    return datetime.combine(day, time(h, m))
+
+
+def with_ext(bot):
+    """데모 장 운영 정보에 미장 프리마켓(18:00~)·국장 애프터마켓(~20:00)을 붙임 (토스 API 모양 그대로)."""
+    orig = bot.m.calendar
+
+    def cal(market):
+        d = orig(market)
+        t = d["today"]
+        if market == "US":
+            o = datetime.fromisoformat(t["regularMarket"]["startTime"][:19])
+            t["preMarket"] = {"startTime": (o - timedelta(hours=5, minutes=30)).isoformat() + "+09:00",
+                              "endTime": o.isoformat() + "+09:00"}
+        else:
+            c = t["integrated"]["regularMarket"]["endTime"]
+            t["integrated"]["afterMarket"] = {"startTime": c, "endTime": f"{DAY.isoformat()}T20:00:00+09:00"}
+        return d
+    bot.m.calendar = cal
+    bot.clock._cache.clear()
+    return bot
+
+
+def buy(bot, mk, sym, now, **kw):
+    p = bot.m.last_price(sym)
+    a = {"action": "BUY", "symbol": sym, "limit": p, "stop": p * (0.97 if mk == "US" else 0.98),
+         "tp1": p * 1.03, "tp2": p * 1.06, "risk": "normal", "reason": "재료 확인"}
+    a.update(kw)
+    return bot.apply_cycle(mk, AgentResult(True, data={"summary": "s", "actions": [a]}, model="t"))
+
+
+def test_calendar_reads_pre_and_after_market():
+    us = {"today": {"date": "2026-12-03",
+                    "preMarket": {"startTime": "2026-12-03T18:00:00+09:00", "endTime": "2026-12-03T23:30:00+09:00"},
+                    "regularMarket": {"startTime": "2026-12-03T23:30:00+09:00", "endTime": "2026-12-04T06:00:00+09:00"}}}
+    kr = {"today": {"date": "2026-12-03", "integrated": {
+        "regularMarket": {"startTime": "2026-12-03T09:00:00+09:00", "endTime": "2026-12-03T15:30:00+09:00"},
+        "afterMarket": {"startTime": "2026-12-03T15:30:00+09:00", "endTime": "2026-12-03T20:00:00+09:00"}}}}
+    assert parse_calendar("US", us)[0].pre_open == at(18)
+    assert parse_calendar("KR", kr)[0].after_close == at(20)
+
+
+def test_us_premarket_one_stock_small_size(tmp_path):
+    clock = VirtualClock(at(18, 30))
+    with clock:
+        bot = with_ext(make_demo_bot(tmp_path / "h", clock, DAY))
+        assert bot.ext_now("US")[0] == "pre"
+        ok, why = bot.entry_window("US")
+        assert not ok and "19:00부터" in why                       # 프리마켓 첫 60분은 진입 안 함
+        clock.t = at(19, 30)
+        assert bot.entry_window("US")[0]
+        res = buy(bot, "US", "DMOA", clock.t)
+        assert "거래대금 $0.0M < $1M" in res[0]                    # 데모엔 프리마켓 거래가 없음 → 거절
+        real_qf = bot.quote_facts
+
+        def qf(sym):
+            q = real_qf(sym)
+            q.dollar_volume = 3_000_000
+            return q
+        bot.quote_facts = qf
+        res = buy(bot, "US", "DMOA", clock.t)
+        p = bot.sleeve("US").positions["DMOA"]
+        assert p.session == "pre" and p.risk == "very_high" and "체결" in res[0]
+        res2 = buy(bot, "US", "DMOB", clock.t)
+        assert "한 번에 1종목" in res2[0] and "DMOB" not in bot.sleeve("US").positions
+        log = (bot.home / "실시간로그.txt").read_text(encoding="utf-8-sig")
+        assert "프리마켓 매수" in log
+        # 정규장이 열려도 프리마켓에서 산 종목은 '이전 장 잔여'로 정리하지 않음
+        s = bot.clock.session("US")
+        bot._leftovers("US", s, s.open + timedelta(minutes=1))
+        assert "DMOA" in bot.sleeve("US").positions
+
+
+def test_premarket_tick_runs_deep_cycle_and_brief(tmp_path):
+    clock = VirtualClock(at(19, 0))
+    with clock:
+        bot = with_ext(make_demo_bot(tmp_path / "h", clock, DAY))
+        bot.cfg.markets = ("US",)
+        calls = []
+        bot.agent.cycle = lambda *a, **k: calls.append(k.get("deep")) or AgentResult(True, data={"actions": []})
+        bot.tick(clock.t)
+        assert calls == ["pre"] and bot.sleeve("US").day == "2026-12-03"
+        clock.t = at(23, 11)
+        bot.tick(clock.t)
+        assert bot.state.brief["US"]["day"] == "2026-12-03"    # 정규장 20분 전 브리핑은 그대로
+
+
+def test_kr_aftermarket_local_guard_limit_sell_and_exit(tmp_path):
+    clock = VirtualClock(at(16, 0))
+    with clock:
+        bot = with_ext(make_demo_bot(tmp_path / "h", clock, DAY))
+        bot.broker.real = True                                    # 실거래처럼: 애프터는 서버 조건주문 대신 봇이 감시
+        sold = []
+        real_sell = bot.broker.sell
+        bot.broker.sell = lambda code, qty, wait_sec=30, limit=None: sold.append(limit) or real_sell(code, qty, wait_sec, limit)
+        bot.broker.holdings = lambda mk: {c: p.qty for c, p in bot.sleeve(mk).positions.items()}
+        bot.broker.positions = lambda mk=None: {c: {"qty": p.qty} for c, p in bot.sleeve("KR").positions.items()}
+        assert bot.ext_now("KR")[0] == "after" and bot.entry_window("KR")[0]
+        buy(bot, "KR", "900001", clock.t)
+        p = bot.sleeve("KR").positions["900001"]
+        assert p.session == "after" and p.guard == "local" and p.orders == []
+        clock.t = at(19, 46)
+        bot._ext_tick("KR", "after", bot.ext_now("KR")[1], clock.t)
+    assert "900001" not in bot.sleeve("KR").positions             # 19:45 정리
+    assert sold and sold[-1] and sold[-1] < bot.m.last_price("900001")   # 시장가 대신 현재가 아래 지정가
+
+
+def test_status_line_says_what_is_next(tmp_path):
+    clock = VirtualClock(at(15, 0))
+    with clock:
+        bot = with_ext(make_demo_bot(tmp_path / "h", clock, DAY))
+        txt = bot.status_line()
+    assert "봇 정상 동작 중" in txt and "14:30 이후 신규 진입 금지" in txt
+    assert "미장: 장 닫힘 · 다음 프리마켓 12-03 18:00 (매수는 19:00부터)" in txt
+
+
+def test_deep_prompt_and_models(tmp_path):
+    c = Council(tmp_path, Config().claude, Config().codex, None, claude_exe="x", codex_exe="y")
+    p = c.cycle_prompt("US", "프리마켓 판단", {}, "규칙", False, deep="pre")
+    assert "정규장 밖 (미장 프리마켓)" in p and "유상증자" in p and "갭" in p
+    assert "effort=\"high\"" in " ".join(c.codex.command(tmp_path / "o", "high"))

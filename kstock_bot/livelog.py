@@ -39,9 +39,11 @@ class LiveLog:
         self.home, self.title, self.echo = home, title, echo
         self.path = home / FILE
         self._day: Optional[date] = None
+        self.last: Optional[datetime] = None
 
     def write(self, text: str) -> None:
         t = now_kst()
+        self.last = t
         lines = str(text).rstrip().split("\n")
         entry = f"[{t:%m-%d %H:%M:%S}] {lines[0]}" + "".join(f"\n    {ln}" for ln in lines[1:]) + "\n\n"
         with _lock(self.path):
