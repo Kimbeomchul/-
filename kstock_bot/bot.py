@@ -71,6 +71,7 @@ class Bot:
         self._scan_cands: Dict[str, tuple] = {}
         self._sig_seen: Dict[str, datetime] = {}
         self._trig_times: Dict[str, List[datetime]] = {}
+        self._kick: set = set()                    # 켜자마자 바로 판단할 시장
 
     # ================================================================ 기본 정보
     def sleeve(self, market: str) -> SleeveState:
@@ -195,7 +196,10 @@ class Bot:
         except Exception:
             pass
         try:
-            d = self.m.daily(symbol, 3) if hasattr(self.m, "daily") else []
+            d = self.m.daily(symbol, 12) if hasattr(self.m, "daily") else []
+            past = [c for c in d if c.ts.date().isoformat() < local_today(mk)][-10:]
+            if len(past) >= 5:
+                q.atr_pct = sum((c.high - c.low) / c.close for c in past if c.close) / len(past)
             ext0 = None if self.clock.open_now(mk) else self.ext_now(mk)
             if d and ext0 and ext0[0] == "day":                          # 데이마켓: 전날 정규장 거래대금 (밤에 팔 수 있나)
                 q.dollar_volume = d[-1].volume * d[-1].close
@@ -262,6 +266,10 @@ class Bot:
             budget, cash = self.budget(mk, prices)
         except Exception as e:
             return BuyPlan(False, f"시세/잔고 조회 실패: {e}", symbol=sym, market=mk)
+        if q.atr_pct is not None and q.atr_pct < scfg.min_atr_pct and abs(q.change or 0) < scfg.issue_move_pct:
+            return BuyPlan(False, f"변동성이 너무 낮음 (최근 하루 평균 진폭 {q.atr_pct:.1%} < {scfg.min_atr_pct:.1%}, "
+                                  f"오늘 {(q.change or 0):+.1%}) — 단타에 안 맞음. 오늘 ±{scfg.issue_move_pct:.0%} 넘게 "
+                                  f"움직이는 큰 이슈가 있을 때만", symbol=sym, market=mk)
         uf = self.cfg.us_filter
         ext = None if self.clock.open_now(mk, now) else self.ext_now(mk, now)
         if ext:                           # 정규장 밖: 무조건 '아주 위험' 크기, 미장은 프리마켓 기준 거래대금·호가
@@ -283,7 +291,9 @@ class Bot:
         s = self.cfg.sleeve(market)
         t = (f"손절폭 {s.min_stop_pct:.1%}~{s.max_stop_pct:.1%} (벗어나면 조정), 1차 익절 최소 +{s.min_tp1_pct:.1%}, "
              f"2차 익절 ≥ 손절폭×{s.min_reward_r:g}, 지정가는 현재가 +{s.max_chase_pct:.1%} 이내, 동시 보유 {s.max_positions}종목, "
-             f"오늘 손절한 종목 재진입 금지, 손절가는 올리기만 가능")
+             f"오늘 손절한 종목 재진입 금지, 손절가는 올리기만 가능, "
+             f"최근 하루 평균 진폭 {s.min_atr_pct:.1%} 미만인 저변동 종목(SPY·QQQ·대형 우량주)은 오늘 ±{s.issue_move_pct:.0%} "
+             f"넘게 움직이지 않으면 거절")
         if market == "US":
             u = self.cfg.us_filter
             t += (f"; 미장: ${u.min_price:g} 미만·오늘 거래대금 ${u.min_dollar_volume / 1e6:.0f}M 미만·호가차이 {u.max_spread_pct:.0%} 초과 거절, "
@@ -980,6 +990,11 @@ class Bot:
             # 장중 판단 주기
             if not agent_ok or self._busy():
                 continue
+            if mk in self._kick:                                     # 켜자마자 한 번 바로 판단
+                self._kick.discard(mk)
+                self.next_cycle[mk] = now + timedelta(minutes=ccfg.interval_min)
+                self.start_cycle(mk)
+                continue
             ok, _ = self.entry_window(mk, now)
             want_entries = ok and not sl.halted and sl.active_count() < self.cfg.sleeve(mk).max_positions
             if want_entries and self._try_signals(mk, now):          # 분봉 신호 → 바로 판단
@@ -1051,6 +1066,11 @@ class Bot:
                         self.exit_position(mk, code, "애프터마켓 마감 전 정리 (오버나이트 안 함)")
             return
         if not agent_ok or self._busy():
+            return
+        if mk in self._kick:
+            self._kick.discard(mk)
+            self.next_cycle[mk] = now + timedelta(minutes=e.interval_min)
+            self.start_cycle(mk, ext=kind)
             return
         ok, _ = self.entry_window(mk, now)
         if ok and not sl.halted and self._try_signals(mk, now, kind):
@@ -1311,6 +1331,11 @@ class Bot:
         lines.append("자금: 원화 잔고 → 국장, 달러 잔고 → 미장 (진입 금액은 잔고의 % 로 자동 계산)")
         lines.append("🔄 이전 기록에서 이어서 진행 — 계좌 확인 결과:" if resumed else "🆕 첫 실행 — 계좌 확인 결과:")
         lines.append(self.reconcile(adopt))
+        now0 = now_kst()
+        live = [mk for mk in self.cfg.markets if self.clock.open_now(mk, now0) or self.ext_now(mk, now0)]
+        self._kick = set(live)
+        lines.append(f"🧠 켜자마자 판단 시작: {', '.join(MK_NAME[m] for m in live)}" if live else
+                     "🧠 지금 열린 장이 없음 → 다음 장(또는 데이·프리·애프터마켓) 시작 때 바로 판단")
         lines.append(f"📝 실시간 로그 (메모장으로 열기): {self.notify.path}")
         self.notify.send("\n".join(lines))
         print(self.write_balance(), flush=True)

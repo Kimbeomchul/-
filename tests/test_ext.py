@@ -196,3 +196,42 @@ def test_quick_prompt(tmp_path):
     p = c.cycle_prompt("KR", "신호", {"signals": [{"symbol": "900001", "name": "데모로봇", "signal": "돌파"}]},
                        "규칙", False, quick=True)
     assert "분봉 신호 — 빠르게" in p and "데모로봇(900001): 돌파" in p and "도구는 4번 이내, 150초" in p
+
+
+def test_low_volatility_rejected_unless_big_move(tmp_path):
+    from kstock_bot.risk import Quote
+    clock = VirtualClock(at(10, 0))
+    with clock:
+        bot = make_demo_bot(tmp_path / "h", clock, DAY)
+        q = Quote(price=100.0, prev_close=99.8, atr_pct=0.011, dollar_volume=1e9, spread_pct=0.0001)
+        bot.quote_facts = lambda sym: q
+        p = bot.plan_buy({"symbol": "900001", "limit": 100, "stop": 98, "tp1": 102, "tp2": 104})
+        assert not p.ok and "변동성이 너무 낮음" in p.reason
+        q.prev_close = 96.0                                        # 오늘 +4% → 큰 이슈로 허용
+        assert bot.plan_buy({"symbol": "900001", "limit": 100, "stop": 98, "tp1": 102, "tp2": 104}).ok
+
+
+def test_start_kicks_claude_immediately(tmp_path):
+    clock = VirtualClock(at(10, 0))
+    with clock:
+        bot = make_demo_bot(tmp_path / "h", clock, DAY)
+        bot.cfg.markets = ("KR",)
+        calls = []
+        bot.agent.cycle = lambda *a, **k: calls.append(a[1]) or AgentResult(True, data={"actions": []})
+        bot.cfg.scan.enabled = False
+
+        class Stop(Exception):
+            pass
+        n = []
+
+        def sleep(sec):
+            n.append(sec)
+            if len(n) >= 1:
+                raise Stop
+        try:
+            bot.run_forever(sleep=sleep)
+        except Stop:
+            pass
+    assert calls and calls[0] == "장중 판단"
+    log = (bot.home / "실시간로그.txt").read_text(encoding="utf-8-sig")
+    assert "켜자마자 판단 시작: 국장" in log

@@ -162,6 +162,7 @@ class Quote:
     warnings: List[str] = field(default_factory=list)
     leverage: Optional[float] = None
     suspended: bool = False
+    atr_pct: Optional[float] = None             # 최근 10일 하루 평균 진폭 (고가-저가)/종가
 
     @property
     def change(self) -> Optional[float]:
