@@ -50,7 +50,8 @@ def test_plan_buy_clamps_stop_and_rejects_chasing():
     assert wide.ok and wide.stop == 9_650 and any("좁힘" in n for n in wide.notes)
     tight = kr_plan({"limit": 10_000, "stop": 9_990})
     assert tight.ok and tight.stop == 9_880
-    chase = kr_plan({"limit": 10_100, "stop": 9_800})
+    assert kr_plan({"limit": 10_090, "stop": 9_800}).ok                 # +0.9% 는 허용 (추격 한도 1%)
+    chase = kr_plan({"limit": 10_110, "stop": 9_800})
     assert not chase.ok and "추격" in chase.reason
     assert not kr_plan({"limit": 10_000, "stop": 10_000}).ok
 
