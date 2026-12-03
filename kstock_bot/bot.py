@@ -195,21 +195,48 @@ class Bot:
         hit = cache.get(market)
         if hit and now - hit[0] < timedelta(minutes=2):
             return hit[1]
-        moves = {}
-        try:
-            if market == "KR":
-                for ix in ("KOSPI", "KOSDAQ"):
-                    moves[ix] = float(self.m.index_change(ix))
+        rows = []                               # (이름, 오늘 등락, 평소 하루 변동폭 or None, 장중 되돌림 비율 or None)
+        names = ("KOSPI", "KOSDAQ") if market == "KR" else g.us_index
+        for ix in names:
+            try:
+                if market == "KR":
+                    chg = float(self.m.index_change(ix))
+                    closes = self.m.index_closes(ix, 21) if hasattr(self.m, "index_closes") else []
+                    hist = closes[:-1] if chg else closes
+                    rebound = None
+                else:
+                    p, pc = self.m.last_price(ix), self.m.prev_close(ix)
+                    if not (p and pc):
+                        continue
+                    chg = p / pc - 1
+                    hist = [c.close for c in self.m.daily(ix, 22) if c.ts.date().isoformat() < local_today(market)]
+                    rebound = None
+                    s = self.clock.open_now(market, now)
+                    if s and chg < 0:
+                        bars = [c for c in self.m.minutes(ix, 400) if c.ts >= s.open]
+                        lo = min((c.low for c in bars), default=0)
+                        if lo and pc > lo:
+                            rebound = (p - lo) / (pc - lo)
+                moves = [abs(b / a - 1) for a, b in zip(hist, hist[1:]) if a]
+                avg = sum(moves[-20:]) / len(moves[-20:]) if len(moves) >= 5 else None
+                rows.append((ix, chg, avg, rebound))
+            except Exception:
+                continue
+        level, parts = 0, []
+        for ix, chg, avg, rebound in rows:
+            if avg:
+                z = -chg / avg
+                lv = 2 if z >= g.bad_sigma else 1 if z >= g.weak_sigma else 0
+                part = f"{ix} {chg:+.1%} (평소 하루 ±{avg:.1%}의 {max(z, 0):.1f}배)"
             else:
-                for sym in g.us_index:
-                    p, pc = self.m.last_price(sym), self.m.prev_close(sym)
-                    if p and pc:
-                        moves[sym] = p / pc - 1
-        except Exception:
-            pass
-        worst = min(moves.values()) if moves else 0.0
-        txt = " · ".join(f"{k} {v:+.1%}" for k, v in moves.items())
-        res = ("bad" if worst <= g.bad_index else "weak" if worst <= g.weak_index else "ok", txt)
+                lv = 2 if chg <= g.bad_index else 1 if chg <= g.weak_index else 0
+                part = f"{ix} {chg:+.1%}"
+            if lv and rebound is not None and rebound >= g.rebound_ratio:
+                lv -= 1
+                part += f" · 저점에서 {rebound:.0%} 되돌림"
+            level = max(level, lv)
+            parts.append(part)
+        res = (("ok", "weak", "bad")[level], " · ".join(parts))
         cache[market] = (now, res)
         return res
 

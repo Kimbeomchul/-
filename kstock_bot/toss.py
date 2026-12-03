@@ -333,6 +333,18 @@ class TossMarket:
             return 0.0
         return last / prev - 1 if prev else 0.0
 
+    def index_closes(self, market: str, count: int = 21) -> List[float]:
+        """지수 일봉 종가 (과거→최근, 오늘 진행 중 봉 포함). 장 분위기 기준(평소 하루 변동폭) 계산용. 1시간 캐시."""
+        cache = self.__dict__.setdefault("_ixc", {})
+        hit = cache.get(market)
+        if hit and time.time() - hit[0] < 3600:
+            return hit[1]
+        rows = self.c.call("GET", f"/api/v1/market-indicators/{market}/candles", {"interval": "1d", "count": count},
+                           group="MARKET_INDICATOR_CHART", per_sec=4)["candles"]
+        out = [num(r["closePrice"]) for r in reversed(rows)]
+        cache[market] = (time.time(), out)
+        return out
+
     # ------------------------------------------------------------ 장 운영 · 환율
     def calendar(self, market: str) -> dict:
         hit = self._cal.get(market)
