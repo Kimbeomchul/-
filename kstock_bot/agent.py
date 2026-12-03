@@ -35,8 +35,10 @@ MARKET_NAME = {"KR": "국장(한국)", "US": "미장(미국)"}
 MCP_SERVER = str(Path(__file__).resolve().with_name("mcp_server.py"))
 
 PRINCIPLES = """## 내 매매 원칙 (꼭 지켜)
-1. 하루 최소 1%는 먹는다는 마인드 — 하지만 억지 매매 금지. 좋은 자리가 없으면 아무것도 안 사는 게 정답이다.
-   오늘 목표(+1%)를 이미 달성했으면 훨씬 까다롭게 고르고, 번 돈을 지키는 쪽을 우선한다.
+1. 하루 최소 1%는 먹는다는 마인드 — 기회가 보이면 적극적으로 들어간다. 다만 근거 없는 억지 매매는 안 한다.
+   오늘 오른 종목도 좋다: 거래량 실린 첫 눌림, VWAP 재돌파, 고점 돌파 재시도면 진입 자리다. 꼭대기에서 장대양봉을 쫓지만 않으면 된다.
+   위험은 봇이 수량·손절로 관리하니, 재료·수급·차트 중 2가지 이상이 맞으면 들어가라.
+   오늘 목표(+1%)를 이미 달성했으면 더 까다롭게 고르고, 번 돈을 지키는 쪽을 우선한다.
 2. 손실은 최소화 — 손절가는 차트 근거(직전 저점, VWAP·돌파 가격 바로 아래) 바로 밑에 둔다. 애매하면 들어가지 않는다.
 3. 너무 위험한 종목(급등 중인 테마주, 소형주, 호가 얇은 종목, 뉴스 불확실)은 risk 를 "high"/"very_high" 로 → 봇이 소액만 산다.
 4. 나는 단타다. 오늘 안에 1차 익절가(+1.5~3%)까지 갈 힘(거래대금·변동성·재료·수급 쏠림)이 있는 종목만 고른다.
@@ -109,16 +111,23 @@ BRIEF = """너는 내 주식 단타 매매를 맡은 트레이더다. 지금은 
 
 DEEP = """## 지금은 정규장 밖 ({session}) — 깐깐하게 분석해라
 거래가 적어서 한 번 물리면 빠져나오기 어렵다. 봇은 '아주 위험' 크기(소액)로 한 번에 한 종목만 산다.
-매수하려면 아래를 전부 확인하고, reason 에 무엇을 확인했는지 적어라. 하나라도 불확실하면 사지 마라.
+아래를 확인하고 reason 에 무엇을 확인했는지 적어라. 2번(함정)에 걸리면 사지 말고, 나머지 중 2가지 이상 맞으면 진입해라.
 1. 재료: 왜 오르는지 뉴스·공시를 직접 확인 (실적, 계약, 승인 등). 재료 없는 급등·루머·테마 묻지마는 패스
 2. 함정: 유상증자(offering)·전환사채·워런트·역분할 이력, 공매도 리포트, 투자경고. 있으면 패스
 3. 거래: 이 세션 거래대금·체결이 충분한지 (candles 1m·5m), orderbook 호가 차이·잔량이 두꺼운지
 4. 차트: 이 세션 고점 대비 위치, VWAP 위 지지, 거래량 실린 눌림인지. 꼭대기 추격 금지
 5. 손절가: 이 세션 눌림 저점 바로 아래. 손절폭이 넓어지면 패스
 6. {extra}
-가장 좋은 1종목만 고르고, 확신이 없으면 actions 는 비워라. 검토한 종목과 탈락 이유는 pass 에 적어라.
-도구는 15번까지 써도 된다.
+가장 좋은 1종목만 고른다. 검토한 종목과 탈락 이유는 pass 에 적어라. 도구는 10번 이내.
 """
+QUICK = """## 분봉 신호 — 빠르게 판단해라 (지금 바로 살지)
+봇의 분봉 스캐너가 방금 아래 종목에서 신호를 잡았다:
+{signals}
+- 이 종목들만 본다. candles(1m) 로 신호가 진짜인지(거래량 실린 돌파·VWAP 재돌파), 손절 자리(신호 직전 눌림 저점)가 가까운지 확인.
+  국장은 investor_flows(수급)나 news, 미장은 orderbook(호가 차이) 중 하나만 더 봐라.{ext}
+- 도구는 4번 이내, {timeout}초 안에 끝내라. 맞으면 바로 BUY (지정가는 현재가 근처), 아니면 pass 에 이유 한 줄.
+"""
+
 DEEP_EXTRA = {"day": "(미장 데이마켓) 토스 자체 시장이라 거래가 아주 적다. 오늘 밤 프리장·정규장에서 오를 이유"
                      "(실적·뉴스·전날 강세 지속·섹터 재료)가 분명한 종목만. 데이마켓 가격이 전날 종가보다 이미 많이 올랐으면 추격 금지. "
                      "전날 정규장 거래대금이 충분해야 밤에 팔 수 있다",
@@ -456,20 +465,27 @@ class Council:
         return s
 
     # ---- 프롬프트
-    def cycle_prompt(self, market: str, phase: str, snapshot: dict, rules: str, closing: bool, deep: str = None) -> str:
+    def cycle_prompt(self, market: str, phase: str, snapshot: dict, rules: str, closing: bool, deep: str = None,
+                     quick: bool = False) -> str:
         ex = {"KR": ("005930", 71200, 69900, 72300, 73800), "US": ("AAPL", 231.5, 226.8, 237.3, 241.0)}[market]
         swing = (',\n  {"action": "SWING", "symbol": "보유 종목", "reason": "오늘 팔지 않고 며칠 보유할 이유 (국장 15시 판단 때만)"}'
                  if closing and market == "KR" else "")
         answer = ANSWER.format(ex_sym=ex[0], ex_limit=ex[1], ex_stop=ex[2], ex_tp1=ex[3], ex_tp2=ex[4], swing=swing,
-                               chase="0.5%" if market == "KR" else "0.8%")
-        if deep:
+                               chase="1%" if market == "KR" else "1.2%")
+        if quick:
+            sig = "\n".join(f"- {x.get('name') or ''}({x['symbol']}): {x['signal']}" for x in snapshot.get("signals", []))
+            ext = (f"\n  지금은 정규장 밖({ {'day': '미장 데이마켓', 'pre': '미장 프리마켓', 'after': '국장 애프터마켓'}.get(deep, deep)})"
+                   " → 거래가 적으니 호가 차이·체결은 꼭 확인." if deep else "")
+            answer = QUICK.format(signals=sig or "-", ext=ext, timeout=self.cfg.quick_timeout) + "\n" + answer
+        elif deep:
             answer = DEEP.format(session={"day": "미장 데이마켓", "pre": "미장 프리마켓", "after": "국장 애프터마켓"}.get(deep, deep),
                                  extra=DEEP_EXTRA.get(deep, "")) + "\n" + answer
         return CYCLE.format(market=MARKET_NAME[market], phase=phase, now=now_kst().strftime("%Y-%m-%d %H:%M"),
                             tools=TOOLS_HINT, web="와 웹 검색" if self.cfg.web_search else "",
                             principles=PRINCIPLES, bot_does=BOT_DOES.format(rules=rules),
                             snapshot=json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"), default=str),
-                            timeout=self.ext.timeout if deep else self.cfg.cycle_timeout, answer=answer)
+                            timeout=self.cfg.quick_timeout if quick else self.ext.timeout if deep else self.cfg.cycle_timeout,
+                            answer=answer)
 
     def brief_prompt(self, market: str, snapshot: dict, open_at: str) -> str:
         focus = "외국인·기관 수급, 환율, 전날 미국장" if market == "KR" else "프리마켓 급등주와 이유, 오늘 경제지표·실적 일정"
@@ -495,18 +511,22 @@ class Council:
         return res
 
     def cycle(self, market: str, phase: str, snapshot: dict, rules: str, closing: bool = False,
-              deep: str = None) -> AgentResult:
-        """deep="pre"/"after": 정규장 밖 → Opus + high, Codex 도 high 로 깊게."""
+              deep: str = None, quick: bool = False) -> AgentResult:
+        """deep="day"/"pre"/"after": 정규장 밖 (ExtConfig 모델). quick: 분봉 신호 빠른 판단 (Sonnet, 짧은 시간)."""
         c, e = self.cfg, self.ext
-        prompt = self.cycle_prompt(market, phase, snapshot, rules, closing, deep)
-        model, effort, timeout = (e.model, e.effort, e.timeout) if deep else (c.cycle_model, c.cycle_effort, c.cycle_timeout)
-        x_timeout = e.timeout if deep else self.codex.cfg.timeout
+        prompt = self.cycle_prompt(market, phase, snapshot, rules, closing, deep, quick)
+        if quick:
+            model, effort, timeout, x_timeout = c.cycle_model, c.cycle_effort, c.quick_timeout, c.quick_timeout
+        elif deep:
+            model, effort, timeout, x_timeout = e.model, e.effort, e.timeout, e.timeout
+        else:
+            model, effort, timeout, x_timeout = c.cycle_model, c.cycle_effort, c.cycle_timeout, self.codex.cfg.timeout
         cr = self.claude.run(prompt, model, effort, timeout, web=c.web_search)
         if deep and not cr.ok and not cr.limit_hit and c.cycle_model != model:
             self.claude.save_raw(market, "판단", cr)            # Opus 실패 → Sonnet 으로 한 번 더
             cr = self.claude.run(prompt, c.cycle_model, "high", timeout, web=c.web_search)
         self.claude.save_raw(market, "판단", cr)
-        res = self.review(market, phase, snapshot, rules, cr, x_timeout, e.codex_effort if deep else None)
+        res = self.review(market, phase, snapshot, rules, cr, x_timeout, e.codex_effort if deep and not quick else None)
         return res
 
     def review_prompt(self, market: str, phase: str, snapshot: dict, rules: str, summary: str,

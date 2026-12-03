@@ -25,7 +25,7 @@ class SleeveConfig:
     default_tp1_pct: float = 0.015        # Claude가 1차 익절가를 안 주면 +1.5%
     tp1_fraction: float = 0.5             # 1차 익절 때 파는 비율 (나머지는 손절가를 본전으로 올려서 보유)
     min_reward_r: float = 1.5             # 2차 익절은 최소 손절폭 × 1.5 위
-    max_chase_pct: float = 0.005          # 지정가가 현재가보다 0.5% 넘게 높으면 추격으로 보고 거절
+    max_chase_pct: float = 0.01           # 지정가가 현재가보다 1% 넘게 높으면 추격으로 보고 거절
     stop_limit_slip: float = 0.01         # 서버 손절 주문: 감시가 닿으면 감시가 -1% 지정가로 매도 (사실상 즉시 체결)
     breakeven_buffer: float = 0.003       # 1차 익절 후 손절가 = 평단 +0.3% (수수료·세금 포함 본전)
     entry_wait_sec: int = 30              # 지정가 매수 대기 시간 (안 되면 취소)
@@ -47,7 +47,7 @@ def us_sleeve() -> SleeveConfig:
         market="US", max_positions=2,
         min_stop_pct=0.02, max_stop_pct=0.07,
         min_tp1_pct=0.02, default_tp1_pct=0.025,
-        max_chase_pct=0.008, stop_limit_slip=0.02, breakeven_buffer=0.004,
+        max_chase_pct=0.012, stop_limit_slip=0.02, breakeven_buffer=0.004,
     )
 
 
@@ -95,6 +95,7 @@ class ClaudeConfig:
     fallback_model: str = "sonnet"
     interval_min: int = 15                # 판단 주기 (분)
     cycle_timeout: int = 300              # 이 시간 안에 답이 없으면 이번 주기는 건너뜀
+    quick_timeout: int = 150              # 분봉 신호 빠른 판단 (Claude·Codex 각각)
     brief_timeout: int = 480
     brief_before_open_min: int = 20       # 장 시작 20분 전 브리핑
     web_search: bool = True               # 미장 뉴스는 WebSearch 로 확인 (토스 API에 뉴스 없음)
@@ -118,11 +119,11 @@ class ExtConfig:
     us_daymarket: bool = True             # 미장 데이마켓 (토스, 한국 낮): 프리장·정규장에 오를 종목 미리 사기
     us_premarket: bool = True
     kr_aftermarket: bool = True
-    interval_min: int = 20                # 판단 주기 (정규장보다 길게: 깊게 분석)
-    model: str = "opus"                   # 확장 세션 판단은 Opus + high (실패하면 cycle_model)
-    effort: str = "high"
-    codex_effort: str = "high"
-    timeout: int = 480
+    interval_min: int = 15                # 정기 판단 주기 (그 사이엔 분봉 스캐너 신호로 바로 판단)
+    model: str = "sonnet"                 # 빠르게: Sonnet (깊게 하려면 "opus" / "high")
+    effort: str = "medium"
+    codex_effort: str = "medium"
+    timeout: int = 300
     max_positions: int = 1                # 확장 세션에서는 한 번에 한 종목만
     max_entries: int = 3                  # 한 세션에 최대 3번 진입 (익절하면 다음 종목)
     day_first_min: int = 30               # 데이마켓 시작 후 30분은 진입 안 함
@@ -136,6 +137,19 @@ class ExtConfig:
     kr_last_entry_before_end_min: int = 60    # 19:00 이후 진입 안 함
     kr_exit_before_end_min: int = 15      # 19:45 애프터 포지션 정리 (오버나이트 안 함)
     sell_slip: float = 0.015              # 정규장 밖 매도는 시장가가 안 돼서 현재가 -1.5% 지정가로
+
+
+@dataclass
+class ScanConfig:
+    """분봉 스캐너: AI 없이 1분마다 후보 종목 1분봉을 훑어 '지금 움직이는' 종목이 보이면 바로 Claude 에게 빠른 판단."""
+    enabled: bool = True
+    every_sec: int = 60
+    top: int = 12                         # 후보 상위 몇 종목의 분봉을 볼지
+    vol_mult: float = 2.5                 # 최근 3분 거래량이 직전 20분 평균의 몇 배 이상
+    max_jump: float = 0.04                # 최근 3분에 이미 4% 넘게 뛰었으면 추격 안 함
+    min_gap_min: int = 3                  # 신호 판단 사이 최소 간격 (시장별)
+    max_per_hour: int = 10                # 시간당 최대 신호 판단 (Pro 사용 한도 보호)
+    symbol_cooldown_min: int = 20         # 같은 종목 신호는 20분에 한 번만
 
 
 @dataclass
@@ -185,6 +199,7 @@ class Config:
     codex: CodexConfig = field(default_factory=CodexConfig)
     swing: SwingConfig = field(default_factory=SwingConfig)
     ext: ExtConfig = field(default_factory=ExtConfig)
+    scan: ScanConfig = field(default_factory=ScanConfig)
     markets: tuple = ("KR", "US")
     # 규칙 엔진·백테스트용
     risk: RiskConfig = field(default_factory=RiskConfig)

@@ -26,6 +26,7 @@ from .models import Position
 from .net import now_kst
 from .notify import Notifier
 from .px import ceil_px, currency_of, floor_px, fmt, market_of, money
+from .scanner import scan_bars
 from .risk import (TIER_NAMES, BotState, BuyPlan, Quote, SleeveState, parse_stamp, plan_adjust, plan_buy,
                    stamp)
 from .sessions import Session, SessionClock, local_today
@@ -66,6 +67,10 @@ class Bot:
         self._open_sessions: Dict[str, Session] = {}
         self._ext_entries: Dict[str, int] = {}
         self._last_beat: Optional[datetime] = None
+        self._scan_next: Dict[str, datetime] = {}
+        self._scan_cands: Dict[str, tuple] = {}
+        self._sig_seen: Dict[str, datetime] = {}
+        self._trig_times: Dict[str, List[datetime]] = {}
 
     # ================================================================ 기본 정보
     def sleeve(self, market: str) -> SleeveState:
@@ -463,16 +468,74 @@ class Bot:
         self.notify.send(f"📋 [{MK_NAME[market]} 오늘 계획 준비 완료] 장중 판단 때 이 계획을 참고합니다",
                          telegram=f"📋 [{MK_NAME[market]} 오늘 계획 · {res.model}]\n{d.get('plan', '')}\n관심: {watch or '-'}")
 
-    def start_cycle(self, market: str, closing: bool = False, ext: str = None) -> None:
-        phase = "장 마감 전 정리 판단 (15:00, 보유 종목을 오늘 팔지 스윙할지)" if closing else \
-            f"{EXT_NAME[ext]} 판단 (정규장 밖)" if ext else "장중 판단"
+    # ================================================================ 분봉 스캐너 → 바로 판단
+    def scan(self, market: str, now: datetime = None) -> List[dict]:
+        """후보 상위 종목의 1분봉에서 신호 찾기 (AI 안 씀). [{symbol, name, signal}]"""
+        now = now or now_kst()
+        sc = self.cfg.scan
+        hit = self._scan_cands.get(market)
+        if not hit or now - hit[0] >= timedelta(minutes=5):        # 후보 목록은 5분마다 새로
+            cands = [c for c in self.candidates(market) if c.get("symbol") and not c.get("error")]
+            hit = (now, cands)
+            self._scan_cands[market] = hit
+        sl = self.sleeve(market)
+        out = []
+        for c in hit[1][:sc.top]:
+            sym = c["symbol"]
+            if sym in sl.positions or sym in sl.stopped_today:
+                continue
+            seen = self._sig_seen.get(sym)
+            if seen and now - seen < timedelta(minutes=sc.symbol_cooldown_min):
+                continue
+            try:
+                sig = scan_bars(self.m.minutes(sym, 30), sc.vol_mult, sc.max_jump)
+            except Exception:
+                continue
+            if sig:
+                out.append({"symbol": sym, "name": c.get("name", ""), "signal": sig, "change": c.get("change")})
+        return out[:3]
+
+    def _try_signals(self, market: str, now: datetime, ext: str = None) -> bool:
+        """1분마다 스캔 → 신호가 있으면 그 종목만 빠른 판단 시작. 시작했으면 True."""
+        sc = self.cfg.scan
+        if not sc.enabled or now < self._scan_next.get(market, now):
+            return False
+        self._scan_next[market] = now + timedelta(seconds=sc.every_sec)
+        recent = [t for t in self._trig_times.get(market, []) if now - t < timedelta(hours=1)]
+        self._trig_times[market] = recent
+        if len(recent) >= sc.max_per_hour or (recent and now - recent[-1] < timedelta(minutes=sc.min_gap_min)):
+            return False
+        try:
+            sigs = self.scan(market, now)
+        except Exception as e:
+            print(f"(스캔 오류 {market}: {e})", flush=True)
+            return False
+        if not sigs:
+            return False
+        for x in sigs:
+            self._sig_seen[x["symbol"]] = now
+        recent.append(now)
+        self.start_cycle(market, ext=ext, signals=sigs)
+        return True
+
+    def start_cycle(self, market: str, closing: bool = False, ext: str = None, signals: List[dict] = None) -> None:
+        if signals:
+            phase = "⚡ 분봉 신호 빠른 판단: " + ", ".join(f"{x.get('name') or x['symbol']} {x['signal']}" for x in signals)
+            if ext:
+                phase += f" ({EXT_NAME[ext]})"
+        else:
+            phase = "장 마감 전 정리 판단 (15:00, 보유 종목을 오늘 팔지 스윙할지)" if closing else \
+                f"{EXT_NAME[ext]} 판단 (정규장 밖)" if ext else "장중 판단"
         ok, why = self.entry_window(market)
         if not closing and not ok:
             phase += f" — 신규 매수 불가: {why} (보유 종목 관리만)"
         snap = self.snapshot(market)
         rules = self.rules_text(market)
         self.notify.send(self._cycle_line(market, phase), push=False)
-        if ext:
+        if signals:
+            snap["signals"] = signals
+            self._launch("cycle", market, lambda: self.agent.cycle(market, phase, snap, rules, False, deep=ext, quick=True))
+        elif ext:
             self._launch("cycle", market, lambda: self.agent.cycle(market, phase, snap, rules, False, deep=ext))
         else:
             self._launch("closing" if closing else "cycle", market,
@@ -919,6 +982,8 @@ class Bot:
                 continue
             ok, _ = self.entry_window(mk, now)
             want_entries = ok and not sl.halted and sl.active_count() < self.cfg.sleeve(mk).max_positions
+            if want_entries and self._try_signals(mk, now):          # 분봉 신호 → 바로 판단
+                continue
             if not (want_entries or sl.positions):
                 continue
             nxt = self.next_cycle.get(mk)
@@ -988,6 +1053,8 @@ class Bot:
         if not agent_ok or self._busy():
             return
         ok, _ = self.entry_window(mk, now)
+        if ok and not sl.halted and self._try_signals(mk, now, kind):
+            return
         if not (ok and not sl.halted) and not self._ext_positions(mk):
             return
         nxt = self.next_cycle.get(mk)

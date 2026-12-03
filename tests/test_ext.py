@@ -152,3 +152,47 @@ def test_us_daymarket_buys_and_keeps_into_night(tmp_path):
         s = bot.clock.session("US")
         bot._leftovers("US", s, s.open + timedelta(minutes=1))     # 정규장 시작: 낮에 산 것도 그날 것
         assert "DMOA" in bot.sleeve("US").positions
+
+
+# ------------------------------------------------------------ 분봉 스캐너 → 바로 빠른 판단
+def _bars(vols, closes):
+    from kstock_bot.models import Candle
+    t0 = at(10, 0)
+    return [Candle(t0 + timedelta(minutes=i), c * 0.999, c * 1.001, c * 0.998, c, v)
+            for i, (v, c) in enumerate(zip(vols, closes))]
+
+
+def test_scan_bars_breakout_and_no_chase():
+    from kstock_bot.scanner import scan_bars
+    flat = [100.0] * 20
+    assert scan_bars(_bars([1000] * 23, flat + [100.0] * 3)) is None                  # 거래량 없음
+    sig = scan_bars(_bars([1000] * 20 + [4000] * 3, flat + [100.2, 100.5, 100.9]))
+    assert sig and "고점 돌파" in sig and "4.0배" in sig
+    assert scan_bars(_bars([1000] * 20 + [4000] * 3, flat + [102, 104, 106])) is None  # 이미 6% 급등 → 추격 안 함
+
+
+def test_signal_triggers_quick_cycle_with_throttle(tmp_path):
+    clock = VirtualClock(at(10, 0))
+    with clock:
+        bot = make_demo_bot(tmp_path / "h", clock, DAY)
+        bot.cfg.markets = ("KR",)
+        calls = []
+        bot.agent.cycle = lambda *a, **k: calls.append((k.get("quick"), a[2].get("signals"))) or \
+            AgentResult(True, data={"actions": []})
+        bot.scan = lambda mk, now=None: [{"symbol": "900001", "name": "데모로봇", "signal": "거래량 3.0배 + 직전 20분 고점 돌파"}]
+        bot.tick(at(10, 0))
+        assert calls and calls[0][0] is True and calls[0][1][0]["symbol"] == "900001"
+        bot.next_cycle["KR"] = at(11, 0)                         # 정기 판단은 아직
+        bot.tick(at(10, 1))                                      # 3분 간격 전에는 다시 안 함
+        assert len(calls) == 1
+        bot.tick(at(10, 4))
+        assert len(calls) == 2
+        log = (bot.home / "실시간로그.txt").read_text(encoding="utf-8-sig")
+        assert "⚡ 분봉 신호 빠른 판단: 데모로봇 거래량 3.0배" in log
+
+
+def test_quick_prompt(tmp_path):
+    c = Council(tmp_path, Config().claude, Config().codex, None, claude_exe="x", codex_exe="y")
+    p = c.cycle_prompt("KR", "신호", {"signals": [{"symbol": "900001", "name": "데모로봇", "signal": "돌파"}]},
+                       "규칙", False, quick=True)
+    assert "분봉 신호 — 빠르게" in p and "데모로봇(900001): 돌파" in p and "도구는 4번 이내, 150초" in p
