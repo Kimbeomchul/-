@@ -29,6 +29,8 @@ class SleeveConfig:
     stop_limit_slip: float = 0.01         # 서버 손절 주문: 감시가 닿으면 감시가 -1% 지정가로 매도 (사실상 즉시 체결)
     breakeven_buffer: float = 0.003       # 1차 익절 후 손절가 = 평단 +0.3% (수수료·세금 포함 본전)
     entry_wait_sec: int = 30              # 지정가 매수 대기 시간 (안 되면 취소)
+    min_atr_pct: float = 0.02             # 최근 10일 하루 평균 진폭이 2% 안 되는 종목(SPY·삼성전자 같은)은 단타에 안 맞아 거절
+    issue_move_pct: float = 0.03          # ...단, 오늘 ±3% 넘게 움직이면 '큰 이슈'로 보고 허용
     # 위험 등급별 (손실 한도 배수, 한 종목 최대 비중)
     tiers: dict = field(default_factory=lambda: {
         "normal": (1.0, 0.40),
