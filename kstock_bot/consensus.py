@@ -118,7 +118,7 @@ def risk_reducing_only(actions: List[dict]) -> List[dict]:
 
 
 # ------------------------------------------------------------------ Claude 발굴 → Codex 승인
-NEEDS_REVIEW = ("BUY", "SWING")          # 위험을 늘리는 것만 Codex 승인. 매도·손절가 상향은 Claude 판단대로 바로
+NEEDS_REVIEW = ("BUY", "SWING", "PLAN")          # 위험을 늘리는 것만 Codex 승인. 매도·손절가 상향은 Claude 판단대로 바로
 
 
 def split_for_review(actions) -> Tuple[List[dict], List[dict]]:
@@ -145,9 +145,12 @@ def apply_review(proposals: List[dict], reviews) -> Tuple[List[dict], List[str]]
         if not ok:
             notes.append(f"{act} {sym}: Codex {'거절' if r else '심사 답 없음'} → 보류" + (f" ({why})" if why else ""))
             continue
-        if act == "BUY":
+        if act in ("BUY", "PLAN"):
             m = merge_buy(a, dict(a, **{k: r[k] for k in ("limit", "stop", "tp1", "tp2", "risk") if r.get(k)}))
             m["reason"] = f"Claude: {str(a.get('reason', ''))[:150]} / Codex 승인: {why}"
+            if act == "PLAN":
+                m.update(action="PLAN", trigger=_hi(a.get("trigger"), r.get("trigger")) or a.get("trigger"),
+                         valid_min=a.get("valid_min"))
             out.append(m)
         else:
             out.append(dict(a, reason=f"{a.get('reason', '')} / Codex 승인: {why}"))

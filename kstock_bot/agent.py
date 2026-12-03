@@ -61,8 +61,14 @@ ANSWER = """## 답 형식 — JSON 객체 하나만 출력 (앞뒤 설명 금지
   {{"action": "SELL", "symbol": "보유 종목", "reason": "지금 바로 전량 매도해야 하는 이유"}},
   {{"action": "ADJUST", "symbol": "보유 종목", "stop": 0, "tp2": 0, "reason": "손절가 올리기 / 2차 익절가 변경 (안 바꾸는 값은 빼기)"}}{swing}
  ],
+ "plans": [
+  {{"symbol": "곧 살 자리가 올 종목", "trigger": {ex_limit}, "limit": {ex_limit}, "stop": {ex_stop}, "tp1": {ex_tp1}, "tp2": {ex_tp2}, "risk": "normal", "valid_min": 30, "reason": "이 가격을 거래량 실려 넘으면 산다 — 근거"}}
+ ],
  "pass": [{{"symbol": "검토했지만 안 산 종목", "reason": "안 산 이유 한 줄"}}],
  "watch": ["다음 주기에 다시 볼 종목·조건 메모"]}}
+plans = 조건부 매수 계획 (최대 5개). 지금 당장 살 자리는 아니지만 곧 올 것 같은 종목 (돌파 직전, 눌림 후 재돌파 대기 등).
+봇이 1분마다 보다가 trigger 가격을 거래량 실려 넘는 순간 AI 확인 없이 바로 limit 지정가로 산다 (valid_min 분 동안 유효, 최대 60).
+그러니 trigger·손절은 차트 근거(직전 고점·저점)로 정확히 적어라. 분봉 타점을 놓치지 않게 후보를 넓게 보고 plans 를 적극적으로 써라.
 살 게 없고 보유 종목도 그대로 두면 "actions": [] 로 답한다. 그래도 summary 와 pass(최대 5개)에 왜 안 샀는지는 꼭 적어라
 (사용자가 판단 사유를 실시간 로그로 읽는다). limit 은 현재가 이하~현재가 +{chase} 이내 지정가."""
 
@@ -81,7 +87,7 @@ CYCLE = """너는 내 주식 단타 매매를 맡은 트레이더다. 지금은 
 {snapshot}
 
 ## 진행 방법
-- 위 정보로 부족한 것만 도구로 확인한다. 도구는 많아야 8~10번 (전체 {timeout}초 안에 끝내야 함).
+- 위 정보로 부족한 것만 도구로 확인한다. 도구는 많아야 12번 (전체 {timeout}초 안에 끝내야 함).
 - 신규 매수 후보는 candles(5m)로 추세·VWAP 위치·거래량을 본다.
   국장: investor_flows(외국인·기관 수급), news. 미장: orderbook(호가 차이), 웹 검색으로 급등 이유/유상증자(offering) 확인.
 - 매수하기 전에 check_order 로 수량·거절 여부를 확인하면 좋다.
@@ -145,7 +151,7 @@ REVIEW = """너는 내 주식 단타 매매의 리스크 심사역이다. 지금
 ## Claude 의 시장 판단
 {summary}
 
-## 심사할 매수안
+## 심사할 매수안 (action "PLAN" = 조건부: trigger 가격을 거래량 실려 넘으면 봇이 바로 limit 로 매수)
 {proposals}
 
 ## 지금 상황 (봇이 미리 모은 정보)
@@ -160,8 +166,8 @@ REVIEW = """너는 내 주식 단타 매매의 리스크 심사역이다. 지금
 
 ## 답 형식 — JSON 객체 하나만
 {{"summary": "심사 의견 한두 줄",
- "reviews": [{{"symbol": "종목", "action": "BUY", "approve": true, "reason": "승인/거절 이유 (무엇을 확인했는지)",
-              "stop": 0, "tp1": 0, "tp2": 0, "limit": 0, "risk": "normal"}}]}}
+ "reviews": [{{"symbol": "종목", "action": "BUY 또는 PLAN (심사한 안 그대로)", "approve": true,
+              "reason": "승인/거절 이유 (무엇을 확인했는지)", "stop": 0, "tp1": 0, "tp2": 0, "limit": 0, "trigger": 0, "risk": "normal"}}]}}
 고치지 않는 숫자는 빼라.
 """
 
@@ -546,6 +552,7 @@ class Council:
         if not cr.ok or not self.codex.available:
             return cr
         need, direct = split_for_review(cr.data.get("actions") or [])
+        need += [dict(p, action="PLAN") for p in (cr.data.get("plans") or []) if isinstance(p, dict) and p.get("symbol")]
         if not need:
             return cr
         res = AgentResult(True, text=cr.text, model=cr.model, seconds=cr.seconds, tools=list(cr.tools), who="council")
@@ -566,7 +573,8 @@ class Council:
             res.seconds = cr.seconds + xr.seconds
             res.tools += xr.tools
         res.notes = notes
-        res.data = dict(cr.data, actions=direct + approved)
+        res.data = dict(cr.data, actions=direct + [a for a in approved if a.get("action") != "PLAN"],
+                        plans=[a for a in approved if a.get("action") == "PLAN"])
         res.parts = [cr] + ([xr] if xr is not None else [])
         return res
 

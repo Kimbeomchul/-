@@ -217,7 +217,17 @@ def opinion_block(market: str, kind: str, r, name: Callable[[str], str]) -> str:
     acts = [a for a in d.get("actions") or [] if isinstance(a, dict)]
     for a in acts[:8]:
         out += action_lines(market, a, name)
-    if not acts:
+    plans = [p for p in d.get("plans") or [] if isinstance(p, dict) and p.get("symbol")]
+    for p in plans[:5]:
+        sym = str(p["symbol"])
+        nm = name(sym)
+        base = _f(p.get("limit"))
+        out.append(f"📋 조건부  {nm + '(' + sym + ')' if nm != sym else sym}  {_px(market, p.get('trigger'))} 돌파 시 "
+                   f"{_px(market, p.get('limit'))} 매수 · 손절 {_px(market, p.get('stop'), base)} · "
+                   f"익절 {_px(market, p.get('tp1'), base)} / {_px(market, p.get('tp2'), base)} · {p.get('valid_min') or 30}분")
+        if p.get("reason"):
+            out.append(f"  사유: {p['reason']}")
+    if not acts and not plans:
         out.append("▶ 매매 제안 없음")
     passed = [p for p in d.get("pass") or [] if p]
     if passed:
@@ -239,7 +249,7 @@ def symbols_in(results) -> List[str]:
     seen = []
     for r in results:
         d = (r.data or {}) if r and r.ok else {}
-        for key in ("actions", "pass", "watch"):
+        for key in ("actions", "plans", "pass", "watch"):
             for a in d.get(key) or []:
                 if isinstance(a, dict) and a.get("symbol") and str(a["symbol"]) not in seen:
                     seen.append(str(a["symbol"]))
