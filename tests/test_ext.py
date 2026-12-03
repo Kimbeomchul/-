@@ -235,3 +235,50 @@ def test_start_kicks_claude_immediately(tmp_path):
     assert calls and calls[0] == "장중 판단"
     log = (bot.home / "실시간로그.txt").read_text(encoding="utf-8-sig")
     assert "켜자마자 판단 시작: 국장" in log
+
+
+# ------------------------------------------------------------ 조건부 계획: AI 가 미리 → 봇이 돌파 순간 바로 매수
+def test_plan_registers_then_bot_buys_on_breakout(tmp_path):
+    from kstock_bot.models import Candle
+    clock = VirtualClock(at(10, 0))
+    with clock:
+        bot = make_demo_bot(tmp_path / "h", clock, DAY)
+        p = bot.m.last_price("900003")
+        plan = {"symbol": "900003", "trigger": p * 1.01, "limit": p * 1.013, "stop": p * 0.99, "tp1": p * 1.035,
+                "tp2": p * 1.06, "valid_min": 30, "reason": "전고점 돌파 대기"}
+        res = bot.apply_cycle("KR", AgentResult(True, data={"summary": "s", "actions": [], "plans": [plan]}, model="t"))
+        assert any("조건부 계획 데모반도체(900003)" in r for r in res) and "900003" in bot.plans["KR"]
+        log = (bot.home / "실시간로그.txt").read_text(encoding="utf-8-sig")
+        assert "📋 조건부  데모반도체(900003)" in log
+        t0 = at(9, 35)
+        quiet = [Candle(t0 + timedelta(minutes=i), p, p, p, p, 1000) for i in range(22)]
+        bot.m.minutes = lambda sym, n=120: quiet
+        bot.check_plans("KR", at(10, 1))                           # 아직 돌파 전 → 안 삼
+        assert "900003" not in bot.sleeve("KR").positions
+        q = p * 1.012
+        spike = quiet + [Candle(t0 + timedelta(minutes=22 + i), q, q, q, q, 5000) for i in range(3)]
+        bot.m.minutes = lambda sym, n=120: spike
+        real_qf = bot.quote_facts
+
+        def qf(sym):
+            x = real_qf(sym)
+            x.price = q
+            return x
+        bot.quote_facts = qf
+        real_buy = bot.broker.buy
+        bot.broker.buy = lambda code, qty, limit, wait_sec=30: real_buy(code, qty, limit, wait_sec) or \
+            __import__("kstock_bot.models", fromlist=["Fill"]).Fill("BUY", code, qty, limit, 0, qty * limit, "", "KR")
+        bot.check_plans("KR", at(10, 2))
+        assert "900003" in bot.sleeve("KR").positions and "900003" not in bot.plans["KR"]
+        log = (bot.home / "실시간로그.txt").read_text(encoding="utf-8-sig")
+        assert "🎯 [국장 조건부 매수] 데모반도체(900003)" in log
+
+
+def test_codex_reviews_plans_too():
+    from kstock_bot.consensus import apply_review
+    out, notes = apply_review([{"action": "PLAN", "symbol": "900003", "trigger": 100, "limit": 101, "stop": 98,
+                                "tp1": 104, "tp2": 106, "reason": "r"}],
+                              [{"symbol": "900003", "action": "PLAN", "approve": True, "reason": "ok", "trigger": 100.5,
+                                "stop": 98.5}])
+    assert out[0]["action"] == "PLAN" and out[0]["trigger"] == 100.5 and out[0]["stop"] == 98.5
+    assert "PLAN 900003: Codex 승인" in notes[0]

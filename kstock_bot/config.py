@@ -146,12 +146,15 @@ class ScanConfig:
     """분봉 스캐너: AI 없이 1분마다 후보 종목 1분봉을 훑어 '지금 움직이는' 종목이 보이면 바로 Claude 에게 빠른 판단."""
     enabled: bool = True
     every_sec: int = 60
-    top: int = 12                         # 후보 상위 몇 종목의 분봉을 볼지
+    top: int = 30                         # 후보 상위 몇 종목의 분봉을 볼지
     vol_mult: float = 2.5                 # 최근 3분 거래량이 직전 20분 평균의 몇 배 이상
     max_jump: float = 0.04                # 최근 3분에 이미 4% 넘게 뛰었으면 추격 안 함
     min_gap_min: int = 3                  # 신호 판단 사이 최소 간격 (시장별)
     max_per_hour: int = 10                # 시간당 최대 신호 판단 (Pro 사용 한도 보호)
     symbol_cooldown_min: int = 20         # 같은 종목 신호는 20분에 한 번만
+    plan_vol_mult: float = 1.5            # 조건부 계획: 돌파 순간 최근 3분 거래량이 직전 20분 평균의 몇 배 이상
+    plan_max_over_limit: float = 0.005    # 이미 계획 지정가보다 0.5% 넘게 올라갔으면 놓친 것 (추격 안 함)
+    plan_max: int = 5
 
 
 @dataclass

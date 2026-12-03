@@ -27,7 +27,7 @@ from .net import now_kst
 from .notify import Notifier
 from .px import ceil_px, currency_of, floor_px, fmt, market_of, money
 from .scanner import scan_bars
-from .risk import (TIER_NAMES, BotState, BuyPlan, Quote, SleeveState, parse_stamp, plan_adjust, plan_buy,
+from .risk import (TIER_NAMES, BotState, BuyPlan, Quote, SleeveState, _num, parse_stamp, plan_adjust, plan_buy,
                    stamp)
 from .sessions import Session, SessionClock, local_today
 from .strategy import swing_decision
@@ -72,6 +72,7 @@ class Bot:
         self._sig_seen: Dict[str, datetime] = {}
         self._trig_times: Dict[str, List[datetime]] = {}
         self._kick: set = set()                    # 켜자마자 바로 판단할 시장
+        self.plans: Dict[str, Dict[str, dict]] = {"KR": {}, "US": {}}   # 승인된 조건부 매수 계획
 
     # ================================================================ 기본 정보
     def sleeve(self, market: str) -> SleeveState:
@@ -385,6 +386,11 @@ class Bot:
                 add(r, "거래대금상위")
             for r in self.m.rankings(market, "TOP_GAINERS", "1d", 15, True):
                 add(r, "상승률상위")
+            try:
+                for r in self.m.rankings(market, "MARKET_TRADING_VOLUME", "realtime", 15, True):
+                    add(r, "거래량상위")
+            except Exception:
+                pass
         except Exception as e:
             return [{"error": f"랭킹 조회 실패: {e}"}]
         if market == "KR" and hasattr(self.m, "flow_rankings"):
@@ -425,6 +431,10 @@ class Bot:
         lc = self.state.last_cycle.get(market)
         if lc:
             snap["last_cycle"] = lc
+        live = [{k: v for k, v in p.items() if k in ("symbol", "trigger", "limit", "stop", "reason")}
+                | {"until": p["expires"].strftime("%H:%M")} for p in (self.plans.get(market) or {}).values()]
+        if live:
+            snap["active_plans"] = live          # 지금 걸려 있는 조건부 계획 (새 판단의 plans 로 통째로 바뀜)
         return snap
 
     # ================================================================ Claude 호출 (백그라운드)
@@ -456,7 +466,7 @@ class Bot:
         if kind == "brief":
             self._apply_brief(market, res)
         else:
-            self.apply_cycle(market, res, closing=(kind == "closing"))
+            self.apply_cycle(market, res, closing=(kind == "closing"), quick=(kind == "quick"))
 
     def start_brief(self, market: str, s: Session) -> None:
         snap = {"account": self.account_view([market]).get(market), "market": self.market_overview(market),
@@ -477,6 +487,88 @@ class Bot:
         watch = ", ".join(f"{w.get('name') or ''}({w.get('symbol')})" for w in d.get("watch", [])[:10] if isinstance(w, dict))
         self.notify.send(f"📋 [{MK_NAME[market]} 오늘 계획 준비 완료] 장중 판단 때 이 계획을 참고합니다",
                          telegram=f"📋 [{MK_NAME[market]} 오늘 계획 · {res.model}]\n{d.get('plan', '')}\n관심: {watch or '-'}")
+
+    # ================================================================ 조건부 매수 계획 (AI 가 미리 계획 → 봇이 순간에 매수)
+    def register_plans(self, market: str, plans: List[dict], replace: bool = True) -> List[str]:
+        now, sc = now_kst(), self.cfg.scan
+        book = self.plans.setdefault(market, {})
+        if replace:
+            book.clear()
+        sl = self.sleeve(market)
+        out = []
+        names = self.names([str(p.get("symbol", "")).strip().upper() if market == "US" else str(p.get("symbol", "")).strip()
+                            for p in plans if isinstance(p, dict)])
+        for p in plans[:sc.plan_max]:
+            if not isinstance(p, dict):
+                continue
+            sym = str(p.get("symbol", "")).strip()
+            sym = sym.upper() if market == "US" else sym
+            trig, stop = _num(p.get("trigger")), _num(p.get("stop"))
+            if not sym or market_of(sym) != market or not trig or not stop or stop >= trig:
+                continue
+            if sym in sl.positions or sym in sl.stopped_today:
+                continue
+            limit = _num(p.get("limit")) or trig * 1.003
+            valid = max(5, min(60, int(_num(p.get("valid_min")) or 30)))
+            book[sym] = {"symbol": sym, "name": names.get(sym, sym), "trigger": trig, "limit": max(limit, trig),
+                         "stop": stop, "tp1": p.get("tp1"), "tp2": p.get("tp2"), "risk": p.get("risk", "normal"),
+                         "reason": str(p.get("reason", ""))[:200], "expires": now + timedelta(minutes=valid),
+                         "next": now, "missed": False}
+            out.append(f"조건부 계획 {names.get(sym, sym)}({sym}): {fmt(market, trig)} 거래량 실려 돌파하면 "
+                       f"{fmt(market, book[sym]['limit'])} 매수 (손절 {fmt(market, stop)}) · {now + timedelta(minutes=valid):%H:%M}까지")
+        return out
+
+    def check_plans(self, market: str, now: datetime = None) -> None:
+        """1분봉을 보다가 계획한 가격을 거래량 실려 넘으면 AI 를 다시 부르지 않고 바로 매수."""
+        now = now or now_kst()
+        book = self.plans.get(market) or {}
+        if not book:
+            return
+        sc = self.cfg.scan
+        for sym, p in list(book.items()):
+            if now >= p["expires"]:
+                del book[sym]
+                continue
+            if now < p["next"]:
+                continue
+            p["next"] = now + timedelta(seconds=20)
+            ok, why = self.entry_window(market, now)
+            if not ok:
+                continue
+            try:
+                bars = self.m.minutes(sym, 25)
+            except Exception:
+                continue
+            if len(bars) < 10:
+                continue
+            price = bars[-1].close
+            if price < p["trigger"]:
+                continue
+            base = bars[-23:-3] or bars[:-3]
+            avg = sum(c.volume for c in base) / len(base) if base else 0
+            vol_x = (sum(c.volume for c in bars[-3:]) / 3) / avg if avg else 0
+            if vol_x < sc.plan_vol_mult:
+                continue
+            if price > p["limit"] * (1 + sc.plan_max_over_limit):
+                if not p["missed"]:
+                    p["missed"] = True
+                    self.notify.send(f"⏭️ [{MK_NAME[market]}] {p['name']}({sym}) 계획가 {fmt(market, p['trigger'])} 돌파했지만 "
+                                     f"이미 {fmt(market, price)} 로 너무 올라감 → 추격 안 함 (눌리면 계획 유지)", push=False)
+                continue
+            limit = min(p["limit"], ceil_px(market, price * 1.003))
+            req = {"symbol": sym, "limit": limit, "stop": p["stop"], "tp1": p["tp1"], "tp2": p["tp2"], "risk": p["risk"]}
+            plan = self.plan_buy(req, now)
+            tag = f"{p['name']}({sym})"
+            if not plan.ok:
+                self.notify.send(f"🎯 [{MK_NAME[market]}] {tag} 계획가 돌파 (거래량 {vol_x:.1f}배) → 봇이 거절: {plan.reason}",
+                                 push=False)
+                del book[sym]
+                continue
+            with self.lock:
+                r = self.enter(plan, f"[조건부 계획 돌파 · 거래량 {vol_x:.1f}배] {p['reason']}")
+            self.notify.send(f"🎯 [{MK_NAME[market]} 조건부 매수] {tag} {fmt(market, p['trigger'])} 돌파 · 거래량 {vol_x:.1f}배 → {r}")
+            if sym in self.sleeve(market).positions:
+                del book[sym]
 
     # ================================================================ 분봉 스캐너 → 바로 판단
     def scan(self, market: str, now: datetime = None) -> List[dict]:
@@ -544,7 +636,7 @@ class Bot:
         self.notify.send(self._cycle_line(market, phase), push=False)
         if signals:
             snap["signals"] = signals
-            self._launch("cycle", market, lambda: self.agent.cycle(market, phase, snap, rules, False, deep=ext, quick=True))
+            self._launch("quick", market, lambda: self.agent.cycle(market, phase, snap, rules, False, deep=ext, quick=True))
         elif ext:
             self._launch("cycle", market, lambda: self.agent.cycle(market, phase, snap, rules, False, deep=ext))
         else:
@@ -563,6 +655,8 @@ class Bot:
         cur = "KRW" if market == "KR" else "USD"
         line = f"🔎 [{MK_NAME[market]}] {who}에게 판단 요청 — {phase}"
         line += f"\n보유: {', '.join(held) if held else '없음'} · 오늘 손익 {money(cur, sl.day_pnl(prices), True)}"
+        if self.plans.get(market):
+            line += f" · 조건부 계획 {len(self.plans[market])}개 대기"
         nxt = self.next_cycle.get(market)
         if nxt and "마감" not in phase:
             line += f" · 다음 판단 {nxt:%H:%M}"
@@ -589,7 +683,7 @@ class Bot:
                              + "\n".join("• " + n for n in notes), push=False)
 
     # ================================================================ Claude 답 실행
-    def apply_cycle(self, market: str, res, closing: bool = False) -> List[str]:
+    def apply_cycle(self, market: str, res, closing: bool = False, quick: bool = False) -> List[str]:
         results = []
         self.log_opinions(market, "마감 판단" if closing else "판단", res)
         if not res or not res.ok:
@@ -640,6 +734,7 @@ class Bot:
                         results.append(f"{tag}: 모르는 동작")
                 except Exception as e:
                     results.append(f"{tag}: 오류 {e}")
+            results += self.register_plans(market, d.get("plans") or [], replace=not quick and not closing)
             self.state.last_cycle[market] = {"time": stamp(), "summary": str(d.get("summary", ""))[:300],
                                              "watch": (d.get("watch") or [])[:8], "results": results}
             self._save()
@@ -970,6 +1065,10 @@ class Bot:
                 self.monitor(mk, now)
             except Exception as e:
                 print(f"(감시 오류 {mk}: {e})", flush=True)
+            try:
+                self.check_plans(mk, now)
+            except Exception as e:
+                print(f"(조건부 계획 확인 오류 {mk}: {e})", flush=True)
             # 마감 처리
             if mk == "KR":
                 t = self.cfg.kr_time
@@ -1045,6 +1144,10 @@ class Bot:
             self.monitor(mk, now)
         except Exception as ex:
             print(f"(감시 오류 {mk}: {ex})", flush=True)
+        try:
+            self.check_plans(mk, now)
+        except Exception as ex:
+            print(f"(조건부 계획 확인 오류 {mk}: {ex})", flush=True)
         agent_ok = self.agent is not None and self.agent.available and not self.agent.cooling(now)
         if kind == "pre" and agent_ok and not self._busy() \
                 and now >= s.open - timedelta(minutes=self.cfg.claude.brief_before_open_min) \
