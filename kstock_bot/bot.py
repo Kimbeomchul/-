@@ -20,6 +20,7 @@ from typing import Dict, List, Optional
 from .brackets import Exit, breakeven, split_tp1
 from .collector import collect_day
 from .config import Config
+from .journal import Journal
 from .ledger import Ledger
 from .livelog import ACT as ACT_NAME, opinion_block, symbols_in
 from .models import Position
@@ -52,6 +53,7 @@ class Bot:
         title = title or ("실거래" if broker.real else "모의투자 (가짜돈)")
         self.notify = Notifier(home, title)
         self.ledger = Ledger(home, title, start=paper_start)
+        self.journal = Journal(home)
         self.clock = clock or SessionClock(market, cfg.markets)
         self.agent = agent
         self.async_agent = async_agent
@@ -726,7 +728,7 @@ class Bot:
                 del book[sym]
                 continue
             with self.lock:
-                r = self.enter(plan, f"[조건부 계획 돌파 · 거래량 {vol_x:.1f}배] {p['reason']}")
+                r = self.enter(plan, f"[조건부 계획 돌파 · 거래량 {vol_x:.1f}배] {p['reason']}", "조건부계획")
             self.notify.send(f"🎯 [{MK_NAME[market]} 조건부 매수] {tag} {fmt(market, p['trigger'])} 돌파 · 거래량 {vol_x:.1f}배 → {r}")
             if sym in self.sleeve(market).positions:
                 del book[sym]
@@ -878,7 +880,10 @@ class Bot:
                     if act == "BUY":
                         plan = self.plan_buy(a)
                         if plan.ok:
-                            results.append(f"{tag}: {self.enter(plan, why)}")
+                            src = "분봉신호" if quick else "마감판단" if closing else \
+                                (EXT_NAME[self.ext_now(market)[0]] if self.ext_now(market) and not self.clock.open_now(market)
+                                 else "정기판단")
+                            results.append(f"{tag}: {self.enter(plan, why, src)}")
                         else:
                             results.append(f"{tag}: 봇이 거절 (위험 규칙) — {plan.reason}")
                     elif act == "SELL":
@@ -908,7 +913,7 @@ class Bot:
         return results
 
     # ================================================================ 매수 · 매도
-    def enter(self, plan: BuyPlan, reason: str) -> str:
+    def enter(self, plan: BuyPlan, reason: str, source: str = "정기판단") -> str:
         mk, scfg = plan.market, self.cfg.sleeve(plan.market)
         sleeve = self.sleeve(mk)
         try:
@@ -941,27 +946,54 @@ class Bot:
         guard = {"server": "토스 서버에 OCO 매도주문 등록 완료", "paper": "모의 OCO 등록",
                  "local": "봇이 10초마다 직접 감시 → 닿으면 지정가 매도 (애프터마켓은 서버 조건주문이 안 됨)"
                  if pos.session == "after" else "⚠️ 서버 조건주문 실패 → 봇이 직접 감시"}[pos.guard]
-        notes = ("\n메모: " + " / ".join(plan.notes)) if plan.notes else ""
+        notes = ("\n📝 " + " / ".join(plan.notes)) if plan.notes else ""
+        level, rtxt = self.regime(mk)
+        self.journal.write({"type": "entry", "market": mk, "symbol": plan.symbol, "name": name, "qty": fill.qty,
+                            "price": fill.price, "stop": pos.stop, "tp1": pos.tp1, "tp2": pos.tp2, "tier": plan.tier,
+                            "session": pos.session, "source": source, "regime": level, "regime_txt": rtxt,
+                            "reason": reason, "notes": plan.notes, "real": self.broker.real})
+        half = pos.tp1_qty if fill.qty > 1 else fill.qty
         self.notify.send(
-            f"🟢 [{MK_NAME[mk]} 매수] {name}({plan.symbol}) · 위험 {TIER_NAMES[plan.tier]}\n"
-            f"✅ {tag}: {fill.qty}주 × {fmt(mk, fill.price)} = {money(fill.currency, fill.net)}\n"
-            f"손절   {fmt(mk, pos.stop)} ({pct(pos.stop)}) → 최대 손실 약 {money(fill.currency, (fill.price - pos.stop) * fill.qty)}\n"
-            f"익절1  {fmt(mk, pos.tp1)} ({pct(pos.tp1)}) → {pos.tp1_qty if fill.qty > 1 else fill.qty}주 매도 후 손절가 본전으로\n"
-            f"익절2  {fmt(mk, pos.tp2)} ({pct(pos.tp2)}) → 나머지\n"
-            f"자동 매도: {guard}\n근거: {reason}{notes}")
+            f"🟢 매수 | {MK_NAME[mk]} {name}({plan.symbol})\n"
+            f"{fill.qty}주 × {fmt(mk, fill.price)} = {money(fill.currency, fill.net)}  ({tag} · 위험 {TIER_NAMES[plan.tier]} · {source})\n"
+            f"🎯 익절  {fmt(mk, pos.tp1)} ({pct(pos.tp1)}) {half}주 → {fmt(mk, pos.tp2)} ({pct(pos.tp2)}) 나머지\n"
+            f"🛑 손절  {fmt(mk, pos.stop)} ({pct(pos.stop)}) · 최대 {money(fill.currency, -(fill.price - pos.stop) * fill.qty, True)}\n"
+            f"💡 {reason}\n"
+            f"⚙️ {guard}{notes}")
         self.write_balance()
         return f"{fill.qty}주 × {fmt(mk, fill.price)} 체결, {'자동 손절·익절 등록' if protected else '봇 직접 감시'}"
 
     def _record_exit(self, market: str, code: str, ex: Exit, label: str) -> float:
         sleeve = self.sleeve(market)
         p = sleeve.positions[code]
-        name = p.name
-        pnl = sleeve.record_exit(code, ex.fill.qty, ex.fill.net, stopped=(ex.kind == "STOP"))
+        name, entry, tp1_done = p.name, p.entry, p.tp1_done
+        pnl = sleeve.record_exit(code, ex.fill.qty, ex.fill.net, stopped=(ex.kind == "STOP" and ex.fill.price < entry))
         self.ledger.record(ex.fill, name, label, pnl)
-        icon = {"TP1": "🟡", "TP2": "💰", "STOP": "🔴"}.get(ex.kind, "⚪")
-        self.notify.send(f"{icon} [{MK_NAME[market]} {KIND_NAME.get(ex.kind, ex.kind)}] {name}({code}) "
-                         f"{ex.fill.qty}주 × {fmt(market, ex.fill.price)} → 손익 {money(ex.fill.currency, pnl, True)}"
-                         + (f"\n{label}" if label else ""))
+        mv = ex.fill.price / entry - 1 if entry else 0.0
+        if ex.kind == "STOP":                     # 손절가에 닿았어도 수익이면 '손절'이 아님 (본전·따라 올린 손절가)
+            title = ("💰 수익 확정 (따라 올린 손절가)" if tp1_done else "💰 수익 확정") if pnl > 0 and mv > 0.002 else \
+                "⚪ 본전 정리" if mv >= -0.002 else "🔴 손절"
+        else:
+            title = {"TP1": "🟡 1차 익절 (절반 매도)", "TP2": "💰 2차 익절"}.get(ex.kind) or \
+                ("💰 정리 (수익)" if pnl > 0 else "⚪ 정리" if pnl > -abs(entry * ex.fill.qty) * 0.002 else "🔴 정리 (손실)")
+        closed = code not in sleeve.positions
+        cur = ex.fill.currency
+        msg = (f"{title} | {MK_NAME[market]} {name}({code})\n"
+               f"{ex.fill.qty}주 × {fmt(market, ex.fill.price)} (매수가 대비 {mv:+.1%}) → {money(cur, pnl, True)}")
+        if not closed:
+            rest = sleeve.positions[code]
+            msg += f"\n남은 {rest.qty}주 · 손절가 {fmt(market, rest.stop)} · 2차 익절 {fmt(market, rest.tp2)}"
+        try:
+            msg += (f"\n오늘 {MK_NAME[market]} {money(cur, sleeve.day_pnl(self.prices(market)), True)}"
+                    f" · 전체 시드 {self.total_day_pct():+.2%}")
+        except Exception:
+            pass
+        if label and ex.kind == "EXIT":
+            msg += f"\n📝 {label}"
+        self.notify.send(msg)
+        self.journal.write({"type": "exit", "market": market, "symbol": code, "name": name, "kind": ex.kind,
+                            "title": title, "qty": ex.fill.qty, "price": ex.fill.price, "pnl": pnl, "move": mv,
+                            "label": label, "closed": closed})
         g = self.cfg.guard
         if ex.kind == "STOP" and pnl < 0:
             sleeve.loss_streak += 1

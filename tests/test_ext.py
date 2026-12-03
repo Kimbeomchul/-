@@ -390,3 +390,29 @@ def test_regime_is_relative_to_recent_index_volatility(tmp_path):
         bot.m.index_change = lambda ix: -0.065                      # -6.5%: 2배 넘음 → 중단
         bot._regime = {}
         assert bot.regime("KR")[0] == "bad"
+
+
+# ------------------------------------------------------------ 매매일지 · 분석용 zip · 알림 문구
+def test_journal_export_and_readable_exit_titles(tmp_path):
+    import zipfile
+    from kstock_bot.brackets import Exit
+    from kstock_bot.journal import export
+    from kstock_bot.models import Fill, Position
+    clock = VirtualClock(at(10, 0))
+    with clock:
+        bot = make_demo_bot(tmp_path / "h", clock, DAY)
+        sl = bot.sleeve("KR")
+        sl.positions["900001"] = Position("900001", "데모로봇", 10_000, 10, 10_150, 10_200, 10_400, at(9, 30).isoformat(),
+                                          cost_basis=10_000, market="KR", tp1_done=True)
+        bot.journal.write({"type": "entry", "market": "KR", "symbol": "900001", "qty": 10, "price": 10_000,
+                           "source": "조건부계획", "tier": "normal"})
+        bot._record_exit("KR", "900001", Exit("STOP", Fill("SELL", "900001", 10, 10_150, 0, 101_500, "", "KR")), "손절가")
+        out = export(bot.home, 14, Config())
+    log = (bot.home / "실시간로그.txt").read_text(encoding="utf-8-sig")
+    assert "💰 수익 확정 (따라 올린 손절가) | 국장 데모로봇(900001)" in log and "🔴 손절" not in log
+    assert "900001" not in sl.stopped_today                          # 수익 정리는 '오늘 손절 종목'이 아님
+    with zipfile.ZipFile(out) as z:
+        names = z.namelist()
+        assert {"요약.txt", "거래별.json", "매매일지.jsonl", "설정.json", "실시간로그.txt"} <= set(names)
+        s = z.read("요약.txt").decode("utf-8")
+    assert "끝난 거래 1건 · 승률 100%" in s and "조건부계획" in s
