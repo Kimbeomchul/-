@@ -103,7 +103,7 @@ class Ledger:
             lines.append("")
         if fx:
             lines.append(f"총 자산 (원화 환산, 1달러={fx:,.1f}원)  {total_krw:,.0f}원")
-        lines += ["", "자세한 기록: 거래내역.txt (엑셀: 거래내역.csv) · Claude 판단: claude_판단.txt"]
+        lines += ["", "자세한 기록: 거래내역.txt (엑셀: 거래내역.csv) · 실시간 로그·AI 판단 사유: 실시간로그.txt"]
         text = "\n".join(lines)
         self.balance.write_text(text + "\n", encoding="utf-8")
         return text

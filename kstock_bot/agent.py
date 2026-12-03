@@ -51,12 +51,14 @@ BOT_DOES = """## 봇이 자동으로 하는 것 (너는 신경 안 써도 됨)
 ANSWER = """## 답 형식 — JSON 객체 하나만 출력 (앞뒤 설명 금지)
 {{"summary": "지금 시장 판단 한두 줄",
  "actions": [
-  {{"action": "BUY", "symbol": "{ex_sym}", "limit": {ex_limit}, "stop": {ex_stop}, "tp1": {ex_tp1}, "tp2": {ex_tp2}, "risk": "normal", "reason": "근거 한 줄"}},
+  {{"action": "BUY", "symbol": "{ex_sym}", "limit": {ex_limit}, "stop": {ex_stop}, "tp1": {ex_tp1}, "tp2": {ex_tp2}, "risk": "normal", "reason": "근거 1~2문장 (수급·차트·뉴스 중 무엇을 보고, 손절가는 어디 아래인지)"}},
   {{"action": "SELL", "symbol": "보유 종목", "reason": "지금 바로 전량 매도해야 하는 이유"}},
   {{"action": "ADJUST", "symbol": "보유 종목", "stop": 0, "tp2": 0, "reason": "손절가 올리기 / 2차 익절가 변경 (안 바꾸는 값은 빼기)"}}{swing}
  ],
+ "pass": [{{"symbol": "검토했지만 안 산 종목", "reason": "안 산 이유 한 줄"}}],
  "watch": ["다음 주기에 다시 볼 종목·조건 메모"]}}
-살 게 없고 보유 종목도 그대로 두면 "actions": [] 로 답한다. limit 은 현재가 이하~현재가 +{chase} 이내 지정가."""
+살 게 없고 보유 종목도 그대로 두면 "actions": [] 로 답한다. 그래도 summary 와 pass(최대 5개)에 왜 안 샀는지는 꼭 적어라
+(사용자가 판단 사유를 실시간 로그로 읽는다). limit 은 현재가 이하~현재가 +{chase} 이내 지정가."""
 
 TOOLS_HINT = ("kstock MCP 도구 (get_account, market_overview, rankings, flow_rankings, quotes, candles, stock_info, "
               "investor_flows, orderbook, news, check_order — 모두 읽기 전용)")
@@ -117,6 +119,7 @@ class AgentResult:
     tools: List[str] = field(default_factory=list)
     notes: List[str] = field(default_factory=list)       # 두 모델 합의 메모
     who: str = "claude"
+    parts: list = field(default_factory=list)            # 합친 결과일 때: 모델별 원래 답 (로그에 각각 적음)
 
 
 def extract_json(text: str) -> Optional[dict]:
@@ -175,7 +178,6 @@ class CliAgent:
         self.enabled = enabled
         self.cooldown_until: Optional[datetime] = None
         self.minimal_flags = False
-        self.log = home / "claude_판단.txt"
         self.raw_dir = home / "claude_기록"
 
     @property
@@ -222,18 +224,9 @@ class CliAgent:
         res.ok, res.data = True, data
         return res
 
-    def write_log(self, market: str, kind: str, res: AgentResult) -> None:
+    def save_raw(self, market: str, kind: str, res: AgentResult) -> None:
+        """AI 답 원문 보관 (사람이 읽는 판단 사유는 봇이 실시간로그.txt 에 적는다)."""
         t = now_kst()
-        head = (f"{t:%Y-%m-%d %H:%M}  [{market} {kind} · {self.who}] {res.model} {res.seconds:.0f}초 · "
-                f"도구 {len(res.tools)}회")
-        with self.log.open("a", encoding="utf-8") as f:
-            if not res.ok:
-                f.write(f"{head}  ❌ {res.error}\n")
-            else:
-                d = res.data
-                f.write(f"{head}  {d.get('summary') or d.get('plan', '')}\n".replace("\n\n", "\n"))
-                for a in d.get("actions", []) or []:
-                    f.write(f"      → {json.dumps(a, ensure_ascii=False)}\n")
         self.raw_dir.mkdir(exist_ok=True)
         with (self.raw_dir / f"{t:%Y%m%d}.jsonl").open("a", encoding="utf-8") as f:
             f.write(json.dumps({"time": t.isoformat(timespec="seconds"), "market": market, "kind": kind, "who": self.who,
@@ -369,7 +362,6 @@ class Council:
         self.home, self.cfg = home, cfg
         self.claude = ClaudeAgent(home, cfg, server, enabled, claude_exe)
         self.codex = CodexAgent(home, codex_cfg or CodexConfig(), server, enabled and codex, codex_exe)
-        self.log = self.claude.log
 
     # ---- 상태
     @property
@@ -386,6 +378,13 @@ class Council:
 
     def cooling(self, now: datetime = None) -> bool:
         return self.claude.cooling(now)
+
+    @property
+    def label(self) -> str:
+        """지금 누가 판단하는지 (로그 한 줄용)."""
+        if self.codex.available and not self.codex.cooling():
+            return "Claude + Codex"
+        return "Claude" + (" (Codex 한도로 쉬는 중)" if self.codex.available else "")
 
     @property
     def status(self) -> str:
@@ -429,11 +428,14 @@ class Council:
         """장전 브리핑은 Claude(Opus) 혼자. 매매가 아니라 계획이라서 합의 필요 없음."""
         c = self.cfg
         prompt = self.brief_prompt(market, snapshot, open_at)
+        first = None
         res = self.claude.run(prompt, c.brief_model, c.brief_effort, c.brief_timeout, web=c.web_search)
         if not res.ok and c.fallback_model and c.fallback_model != c.brief_model:
-            self.claude.write_log(market, "브리핑", res)
+            self.claude.save_raw(market, "브리핑", res)
+            first = res
             res = self.claude.run(prompt, c.fallback_model, c.cycle_effort, c.brief_timeout, web=c.web_search)
-        self.claude.write_log(market, "브리핑", res)
+        self.claude.save_raw(market, "브리핑", res)
+        res.parts = [first, res] if first else [res]
         return res
 
     def cycle(self, market: str, phase: str, snapshot: dict, rules: str, closing: bool = False) -> AgentResult:
@@ -447,14 +449,14 @@ class Council:
                                   daemon=True)
             th.start()
         cr = self.claude.run(prompt, c.cycle_model, c.cycle_effort, c.cycle_timeout, web=c.web_search)
-        self.claude.write_log(market, "판단", cr)
+        self.claude.save_raw(market, "판단", cr)
         if th:
             th.join(self.codex.cfg.timeout + 30)
         xr: Optional[AgentResult] = box.get("x")
         if xr is not None:
-            self.codex.write_log(market, "판단", xr)
+            self.codex.save_raw(market, "판단", xr)
         res = self.combine(cr, xr, use_codex)
-        self.note_lines(res.notes)
+        res.parts = [cr] + ([xr] if xr is not None else [])
         return res
 
     def combine(self, cr: AgentResult, xr: Optional[AgentResult], used_codex: bool) -> AgentResult:
@@ -484,14 +486,3 @@ class Council:
                 res.notes.append("둘 다 이번엔 매매 없음")
         res.data = {"summary": summary, "actions": actions, "watch": watch[:10]}
         return res
-
-    def note_lines(self, lines: List[str]) -> None:
-        if not lines:
-            return
-        with self.log.open("a", encoding="utf-8") as f:
-            for line in lines:
-                f.write(f"      [합의] {line}\n")
-
-    def note_result(self, line: str) -> None:
-        with self.log.open("a", encoding="utf-8") as f:
-            f.write(f"      [실행] {line}\n")

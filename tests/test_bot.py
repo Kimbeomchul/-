@@ -26,7 +26,11 @@ def test_demo_full_day(tmp_path):
     assert st["US"]["sells"] >= 2
     txt = (home / "거래내역.txt").read_text(encoding="utf-8")
     assert "[국장] 매수" in txt and "[미장] 매수" in txt and "1차 익절" in txt and "손절가" in txt
-    log = "".join(p.read_text(encoding="utf-8") for p in home.glob("알림_*.log"))
+    log = (home / "실시간로그.txt").read_text(encoding="utf-8-sig")
+    assert log.startswith("===== 주식 봇 실시간 로그 2026-") or "실시간 로그" in log.splitlines()[0]
+    assert "🧠 [국장 장전 브리핑]" in log and "🧠 [국장 판단]" in log and "🧠 [미장 판단]" in log
+    assert "사유: 외국인 순매수 1위" in log and "검토했지만 안 산 종목" in log and "📌 [국장 실행 결과]" in log
+    assert "🔎 [국장] 데모 판단자에게 판단 요청" in log
     assert "본전" in log and "아주 위험" in log and "미장 마감 전 정리" in log
     assert "[국장 오늘 마감]" in log and "[미장 오늘 마감]" in log           # 장 끝나면 결과 알림
     assert list((home.parent / "minute").glob("*/900001.csv"))               # 국장 분봉 저장

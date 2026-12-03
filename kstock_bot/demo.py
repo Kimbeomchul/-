@@ -32,7 +32,7 @@ class VirtualClock:
         self.t += timedelta(**kw)
 
     def __enter__(self) -> "VirtualClock":
-        from . import (agent, bot, broker, collector, consensus, data, ledger, net, notify, risk,  # noqa: F401
+        from . import (agent, bot, broker, collector, consensus, data, ledger, livelog, net, notify, risk,  # noqa: F401
                        sessions, strategy, tools, toss)
         for name, mod in list(sys.modules.items()):
             if name.startswith("kstock_bot") and callable(getattr(mod, "now_kst", None)):
@@ -51,6 +51,7 @@ class DemoAgent:
     available = True
     cooldown_until = None
     status = "데모 판단자 (정해진 시나리오: 국장 2번 · 미장 2번 매수)"
+    label = "데모 판단자"
     # (개장 후 분, 종목, 손절폭, 1차 익절, 2차 익절, 위험 등급, 근거)
     PLAN = {"KR": [(15, "900001", 0.018, 0.015, 0.03, "normal", "외국인 순매수 1위 + VWAP 위 첫 눌림"),
                    (90, "900003", 0.015, 0.015, 0.03, "normal", "기관 순매수 + 횡보 후 거래량 실린 돌파")],
@@ -68,7 +69,7 @@ class DemoAgent:
     def brief(self, market, snapshot, open_at) -> AgentResult:
         watch = [{"symbol": p[1], "why": p[6]} for p in self.PLAN[market]]
         return AgentResult(True, data={"plan": f"(데모) {market} 오늘은 수급 좋은 종목 눌림만 노림", "watch": watch,
-                                       "avoid": []}, model="demo")
+                                       "avoid": []}, model="demo", who="demo")
 
     def cycle(self, market, phase, snapshot, rules, closing=False) -> AgentResult:
         self.calls.append((now_kst(), market, closing))
@@ -85,10 +86,10 @@ class DemoAgent:
                                  "tp2": p * (1 + t2), "risk": risk, "reason": why})
                     self.bought.add(sym)
                     break
-        return AgentResult(True, data={"summary": f"(데모) 개장 후 {mins:.0f}분", "actions": acts}, model="demo")
-
-    def note_result(self, line: str) -> None:
-        pass
+        passed = [] if acts else [{"symbol": p[1], "reason": f"개장 후 {p[0]}분 시나리오 전 (아직 자리 아님)"}
+                                  for p in self.PLAN[market] if p[1] not in self.bought][:2]
+        return AgentResult(True, data={"summary": f"(데모) 개장 후 {mins:.0f}분", "actions": acts, "pass": passed},
+                           model="demo", who="demo")
 
 
 def make_demo_bot(home: Path, clock: VirtualClock, day=None, cfg=None):
@@ -122,5 +123,5 @@ def run_demo(home: Path = None) -> Path:
         clock.t = datetime.combine(day, time(23, 0))
         run_until(bot, clock, datetime.combine(day + timedelta(days=1), time(6, 10)))
         print("\n" + bot.write_balance())
-    print(f"\n데모 기록 폴더: {home}  (잔고.txt / 거래내역.txt / 알림_*.log)")
+    print(f"\n데모 기록 폴더: {home}  (실시간로그.txt / 잔고.txt / 거래내역.txt)")
     return home

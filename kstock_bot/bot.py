@@ -20,6 +20,7 @@ from .brackets import Exit, breakeven, split_tp1
 from .collector import collect_day
 from .config import Config
 from .ledger import Ledger
+from .livelog import ACT as ACT_NAME, opinion_block, symbols_in
 from .models import Position
 from .net import now_kst
 from .notify import Notifier
@@ -45,8 +46,9 @@ class Bot:
         home.mkdir(parents=True, exist_ok=True)
         self.state_path = home / "state.json"
         self.state = BotState.load(self.state_path)
-        self.notify = Notifier(home)
-        self.ledger = Ledger(home, title or ("실거래" if broker.real else "모의투자 (가짜돈)"), start=paper_start)
+        title = title or ("실거래" if broker.real else "모의투자 (가짜돈)")
+        self.notify = Notifier(home, title)
+        self.ledger = Ledger(home, title, start=paper_start)
         self.clock = clock or SessionClock(market, cfg.markets)
         self.agent = agent
         self.async_agent = async_agent
@@ -98,6 +100,20 @@ class Bot:
             return self.m.names([symbol]).get(symbol, symbol) if hasattr(self.m, "names") else symbol
         except Exception:
             return symbol
+
+    def names(self, symbols: List[str]) -> Dict[str, str]:
+        """종목 이름 (보유 종목은 기억한 이름, 나머지는 한 번에 조회)."""
+        out = {}
+        for mk in ("KR", "US"):
+            for code, p in self.sleeve(mk).positions.items():
+                out[code] = p.name
+        ask = [s for s in symbols if s and s not in out]
+        if ask and hasattr(self.m, "names"):
+            try:
+                out.update({k: v for k, v in (self.m.names(ask) or {}).items() if v})
+            except Exception:
+                pass
+        return out
 
     def entry_window(self, market: str, now: datetime = None) -> tuple:
         now = now or now_kst()
@@ -359,6 +375,7 @@ class Bot:
 
     def _apply_brief(self, market: str, res) -> None:
         s = self.clock.session(market)
+        self.log_opinions(market, "장전 브리핑", res)
         if not res or not res.ok:
             self.notify.send(f"⚠️ {MK_NAME[market]} 브리핑 실패: {res.error if res else '?'} (장중 판단은 그대로 진행)")
             return
@@ -367,7 +384,8 @@ class Bot:
                                     "avoid": d.get("avoid", [])[:10], "model": res.model}
         self._save()
         watch = ", ".join(f"{w.get('name') or ''}({w.get('symbol')})" for w in d.get("watch", [])[:10] if isinstance(w, dict))
-        self.notify.send(f"📋 [{MK_NAME[market]} 오늘 계획 · {res.model}]\n{d.get('plan', '')}\n관심: {watch or '-'}")
+        self.notify.send(f"📋 [{MK_NAME[market]} 오늘 계획 준비 완료] 장중 판단 때 이 계획을 참고합니다",
+                         telegram=f"📋 [{MK_NAME[market]} 오늘 계획 · {res.model}]\n{d.get('plan', '')}\n관심: {watch or '-'}")
 
     def start_cycle(self, market: str, closing: bool = False) -> None:
         phase = "장 마감 전 정리 판단 (15:00, 보유 종목을 오늘 팔지 스윙할지)" if closing else "장중 판단"
@@ -376,12 +394,51 @@ class Bot:
             phase += f" — 신규 매수 불가: {why} (보유 종목 관리만)"
         snap = self.snapshot(market)
         rules = self.rules_text(market)
+        self.notify.send(self._cycle_line(market, phase), push=False)
         self._launch("closing" if closing else "cycle", market,
                      lambda: self.agent.cycle(market, phase, snap, rules, closing))
+
+    def _cycle_line(self, market: str, phase: str) -> str:
+        """판단을 요청할 때 한 줄: 누구에게 · 지금 보유·손익 (봇이 살아 있는지도 보임)."""
+        who = getattr(self.agent, "label", "AI")
+        sl = self.sleeve(market)
+        prices = self.prices(market)
+        held = []
+        for code, p in sl.positions.items():
+            now_p = prices.get(code)
+            held.append(f"{p.name} {now_p / p.entry - 1:+.1%}" if now_p and p.entry else p.name)
+        cur = "KRW" if market == "KR" else "USD"
+        line = f"🔎 [{MK_NAME[market]}] {who}에게 판단 요청 — {phase}"
+        line += f"\n보유: {', '.join(held) if held else '없음'} · 오늘 손익 {money(cur, sl.day_pnl(prices), True)}"
+        nxt = self.next_cycle.get(market)
+        if nxt and "마감" not in phase:
+            line += f" · 다음 판단 {nxt:%H:%M}"
+        return line
+
+    def log_opinions(self, market: str, kind: str, res) -> None:
+        """Claude·Codex 각각의 판단과 사유를 실시간로그.txt 에 (사람이 읽는 글로)."""
+        if res is None:
+            return
+        parts = [r for r in (getattr(res, "parts", None) or [res]) if r is not None]
+        try:
+            names = self.names(symbols_in(parts))
+        except Exception:
+            names = {}
+        name = lambda sym: names.get(sym, sym)
+        for r in parts:
+            try:
+                self.notify.send(opinion_block(market, kind, r, name), push=False)
+            except Exception as e:
+                self.notify.send(f"(판단 기록 실패: {e})", push=False)
+        notes = getattr(res, "notes", None)
+        if notes:
+            self.notify.send(f"🤝 [{MK_NAME[market]} 합의 결과] 둘이 같은 매매를 말할 때만 실행\n"
+                             + "\n".join("• " + n for n in notes), push=False)
 
     # ================================================================ Claude 답 실행
     def apply_cycle(self, market: str, res, closing: bool = False) -> List[str]:
         results = []
+        self.log_opinions(market, "마감 판단" if closing else "판단", res)
         if not res or not res.ok:
             err = res.error if res else "응답 없음"
             if res and res.limit_hit:
@@ -390,55 +447,55 @@ class Bot:
                 self.notify.send(f"⏸️ Claude 사용 한도 도달 → {self.state.claude_cooldown_until[11:16]}까지 판단 쉼 "
                                  f"(보유 종목 손절·익절은 계속 자동)")
             else:
-                print(f"[{now_kst():%H:%M}] 판단 실패: {err}", flush=True)
+                self.notify.send(f"📌 [{MK_NAME[market]} 실행] 판단 실패 ({err[:120]}) → 이번 주기 매매 없음 "
+                                 f"(보유 종목 손절·익절은 계속 자동)", push=False)
             self._save()
             return results
         d = res.data
+        acts = [a for a in (d.get("actions") or [])[:6] if isinstance(a, dict) and str(a.get("symbol", "")).strip()]
+        names = self.names([str(a["symbol"]).strip().upper() if market == "US" else str(a["symbol"]).strip()
+                            for a in acts])
         with self.lock:
-            for a in (d.get("actions") or [])[:6]:
-                if not isinstance(a, dict):
-                    continue
+            for a in acts:
                 act = str(a.get("action", "")).upper()
                 sym = str(a.get("symbol", "")).strip()
-                if not sym:
-                    continue
                 if market_of(sym) != market:
-                    results.append(f"{act} {sym}: 다른 시장 종목이라 무시")
+                    results.append(f"{ACT_NAME.get(act, act)} {sym}: 다른 시장 종목이라 무시")
                     continue
                 sym = sym.upper() if market == "US" else sym
+                tag = f"{ACT_NAME.get(act, act)} {names[sym]}({sym})" if names.get(sym, sym) != sym else \
+                    f"{ACT_NAME.get(act, act)} {sym}"
                 why = str(a.get("reason", ""))[:200]
                 try:
                     if act == "BUY":
                         plan = self.plan_buy(a)
                         if plan.ok:
-                            r = self.enter(plan, why)
-                            results.append(f"BUY {sym}: {r}")
+                            results.append(f"{tag}: {self.enter(plan, why)}")
                         else:
-                            results.append(f"BUY {sym}: 거절 — {plan.reason}")
+                            results.append(f"{tag}: 봇이 거절 (위험 규칙) — {plan.reason}")
                     elif act == "SELL":
                         if sym in self.sleeve(market).positions:
                             self.exit_position(market, sym, f"AI 판단 매도: {why}")
-                            results.append(f"SELL {sym}: 실행")
+                            results.append(f"{tag}: 전량 매도 실행")
                         else:
-                            results.append(f"SELL {sym}: 보유 안 함")
+                            results.append(f"{tag}: 보유 안 함")
                     elif act == "ADJUST":
-                        results.append(f"ADJUST {sym}: {self.adjust(market, sym, a, why)}")
+                        results.append(f"{tag}: {self.adjust(market, sym, a, why)}")
                     elif act == "SWING":
-                        results.append(f"SWING {sym}: {self.swing(market, sym, why, closing)}")
+                        results.append(f"{tag}: {self.swing(market, sym, why, closing)}")
                     else:
-                        results.append(f"{act} {sym}: 모르는 동작")
+                        results.append(f"{tag}: 모르는 동작")
                 except Exception as e:
-                    results.append(f"{act} {sym}: 오류 {e}")
+                    results.append(f"{tag}: 오류 {e}")
             self.state.last_cycle[market] = {"time": stamp(), "summary": str(d.get("summary", ""))[:300],
                                              "watch": (d.get("watch") or [])[:8], "results": results}
             self._save()
-        for r in results:
-            self.agent.note_result(r) if self.agent else None
         tools = f" · 도구 {len(res.tools)}회" if res.tools else ""
         agree = ("\n합의: " + " / ".join(res.notes)) if getattr(res, "notes", None) else ""
-        self.notify.send(f"🤖 [{MK_NAME[market]} 판단 · {res.model} {res.seconds:.0f}초{tools}]\n"
-                         f"{d.get('summary', '')}{agree}" + ("\n" + "\n".join("• " + r for r in results) if results else
-                                                             "\n• 이번엔 매매 없음"), push=bool(results))
+        lines = "\n".join("• " + r for r in results) if results else "• 이번엔 매매 없음"
+        self.notify.send(f"📌 [{MK_NAME[market]} 실행 결과]\n{lines}", push=bool(results),
+                         telegram=f"🤖 [{MK_NAME[market]} 판단 · {res.model} {res.seconds:.0f}초{tools}]\n"
+                                  f"{d.get('summary', '')}{agree}\n{lines}")
         return results
 
     # ================================================================ 매수 · 매도
@@ -972,6 +1029,7 @@ class Bot:
         lines.append("자금: 원화 잔고 → 국장, 달러 잔고 → 미장 (진입 금액은 잔고의 % 로 자동 계산)")
         lines.append("🔄 이전 기록에서 이어서 진행 — 계좌 확인 결과:" if resumed else "🆕 첫 실행 — 계좌 확인 결과:")
         lines.append(self.reconcile(adopt))
+        lines.append(f"📝 실시간 로그 (메모장으로 열기): {self.notify.path}")
         self.notify.send("\n".join(lines))
         print(self.write_balance(), flush=True)
         while True:
