@@ -418,8 +418,43 @@ class Bot:
             if i.get("type") in ("ETF", "FOREIGN_ETF", "ETN"):
                 x["tags"].append(i["type"])
         self.seen[market].update(syms)
-        out = sorted(rows.values(), key=lambda x: (-len(x["tags"]), -(x.get("amount") or 0)))
-        return out[:30]
+        out = sorted(rows.values(), key=lambda x: (-len(x["tags"]), -(x.get("amount") or 0)))[:30]
+        if market == "KR":
+            for x in out[:15]:
+                x.update(self._kr_detail(x["symbol"], x.get("price")))
+        return out
+
+    def _kr_detail(self, sym: str, price: float = None) -> dict:
+        """국장 후보 숫자: 거래대금·거래량 배수(20일 평균 대비)·외인/기관 순매수(오늘·5일, 억 원). 5분 캐시."""
+        now = now_kst()
+        cache = self.__dict__.setdefault("_kr_cache", {})
+        hit = cache.get(sym)
+        if hit and now - hit[0] < timedelta(minutes=5):
+            return hit[1]
+        out = {}
+        try:
+            d = self.m.daily(sym, 21)
+            if d:
+                today, past = d[-1], d[:-1][-20:]
+                price = price or today.close
+                out["거래대금_억"] = round(today.volume * today.close / 1e8, 1)
+                avg = sum(c.volume for c in past) / len(past) if past else 0
+                if avg:
+                    out["거래량_20일평균대비"] = round(today.volume / avg, 1)
+        except Exception:
+            pass
+        try:
+            f = self.m.flows(sym, 5) if hasattr(self.m, "flows") else []
+            if f and price:
+                eok = lambda v: round((v or 0) * price / 1e8, 1)
+                out["외인_최근일_억"], out["기관_최근일_억"] = eok(f[0].get("foreign")), eok(f[0].get("institution"))
+                out["외인_5일_억"] = eok(sum(r.get("foreign") or 0 for r in f))
+                out["기관_5일_억"] = eok(sum(r.get("institution") or 0 for r in f))
+                out["수급_기준일"] = f[0].get("date")
+        except Exception:
+            pass
+        cache[sym] = (now, out)
+        return out
 
     def snapshot(self, market: str) -> dict:
         snap = {"account": self.account_view([market]).get(market), "market": self.market_overview(market),

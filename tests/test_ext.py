@@ -282,3 +282,12 @@ def test_codex_reviews_plans_too():
                                 "stop": 98.5}])
     assert out[0]["action"] == "PLAN" and out[0]["trigger"] == 100.5 and out[0]["stop"] == 98.5
     assert "PLAN 900003: Codex 승인" in notes[0]
+
+
+def test_kr_candidates_carry_volume_and_flows(tmp_path):
+    clock = VirtualClock(at(10, 0))
+    with clock:
+        bot = make_demo_bot(tmp_path / "h", clock, DAY)
+        c = [x for x in bot.candidates("KR") if x["symbol"] == "900001"][0]
+    assert "거래대금_억" in c and "거래량_20일평균대비" in c
+    assert "외인_최근일_억" in c and "기관_5일_억" in c and any("외인순매수" in t for t in c["tags"])
