@@ -27,7 +27,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import List, Optional
 
-from .config import ClaudeConfig, CodexConfig
+from .config import ClaudeConfig, CodexConfig, ExtConfig
 from .consensus import merge, risk_reducing_only
 from .net import KST, now_kst
 
@@ -103,6 +103,22 @@ BRIEF = """너는 내 주식 단타 매매를 맡은 트레이더다. 지금은 
 ## 답 형식 — JSON 객체 하나만
 {{"plan": "오늘 계획 3~6줄", "watch": [{{"symbol": "", "name": "", "why": "", "entry_idea": ""}}], "avoid": ["..."]}}
 """
+
+DEEP = """## 지금은 정규장 밖 ({session}) — 깐깐하게 분석해라
+거래가 적어서 한 번 물리면 빠져나오기 어렵다. 봇은 '아주 위험' 크기(소액)로 한 번에 한 종목만 산다.
+매수하려면 아래를 전부 확인하고, reason 에 무엇을 확인했는지 적어라. 하나라도 불확실하면 사지 마라.
+1. 재료: 왜 오르는지 뉴스·공시를 직접 확인 (실적, 계약, 승인 등). 재료 없는 급등·루머·테마 묻지마는 패스
+2. 함정: 유상증자(offering)·전환사채·워런트·역분할 이력, 공매도 리포트, 투자경고. 있으면 패스
+3. 거래: 이 세션 거래대금·체결이 충분한지 (candles 1m·5m), orderbook 호가 차이·잔량이 두꺼운지
+4. 차트: 이 세션 고점 대비 위치, VWAP 위 지지, 거래량 실린 눌림인지. 꼭대기 추격 금지
+5. 손절가: 이 세션 눌림 저점 바로 아래. 손절폭이 넓어지면 패스
+6. {extra}
+가장 좋은 1종목만 고르고, 확신이 없으면 actions 는 비워라. 검토한 종목과 탈락 이유는 pass 에 적어라.
+도구는 15번까지 써도 된다.
+"""
+DEEP_EXTRA = {"pre": "(미장 프리마켓) 정규장 시작 때 갭 메우며 급락할 위험이 큰지, 프리마켓 고점이 저항이 될지",
+              "after": "(국장 애프터마켓) 19:45 에 봇이 강제로 정리하니 그 전에 1차 익절가가 나올 만한지, "
+                       "장 마감 후 공시·뉴스로 움직이는 종목인지"}
 
 DENY = ["Bash", "Edit", "Write", "Read", "Glob", "Grep", "NotebookEdit", "WebFetch", "Task", "Agent", "TodoWrite"]
 
@@ -291,7 +307,7 @@ class CodexAgent(CliAgent):
     def model_name(self) -> str:
         return self.cfg.model or "codex"
 
-    def command(self, out_file: Path) -> List[str]:
+    def command(self, out_file: Path, effort: str = None) -> List[str]:
         c = self.cfg
         env = {"KSTOCK_API": self.server.url if self.server else "", "KSTOCK_TOKEN": self.server.token if self.server else "",
                "KSTOCK_AGENT": "codex", "PYTHONIOENCODING": "utf-8"}
@@ -304,7 +320,7 @@ class CodexAgent(CliAgent):
             cmd.append("--ephemeral")
         if c.model:
             cmd += ["-m", c.model]
-        cmd += ["-c", f"model_reasoning_effort={json.dumps(c.effort)}",
+        cmd += ["-c", f"model_reasoning_effort={json.dumps(effort or c.effort)}",
                 "-c", f"mcp_servers.kstock.command={json.dumps(sys.executable)}",
                 "-c", f"mcp_servers.kstock.args={json.dumps([MCP_SERVER])}",
                 "-c", f"mcp_servers.kstock.env={toml_env}",
@@ -314,19 +330,19 @@ class CodexAgent(CliAgent):
                 "-"]
         return cmd
 
-    def run(self, prompt: str, timeout: int = None) -> AgentResult:
+    def run(self, prompt: str, timeout: int = None, effort: str = None) -> AgentResult:
         if not self.exe:
             return AgentResult(False, error="Codex 없음", who=self.who)
         timeout = timeout or self.cfg.timeout
         out_file = self.home / f"codex_답_{threading.get_ident()}.txt"
         out_file.unlink(missing_ok=True)
-        r, fail, sec = self._exec(self.command(out_file), prompt, timeout, self.model_name)
+        r, fail, sec = self._exec(self.command(out_file, effort), prompt, timeout, self.model_name)
         if fail:
             return fail
         out, err = (r.stdout or ""), (r.stderr or "").strip()
         if not self.minimal_flags and re.search(r"unexpected argument '--ephemeral'", err):
             self.minimal_flags = True
-            return self.run(prompt, timeout)
+            return self.run(prompt, timeout, effort)
         text, errors, failed = "", [], r.returncode != 0
         for line in out.splitlines():
             try:
@@ -358,8 +374,10 @@ class Council:
     """봇이 상대하는 판단자. Claude 혼자, 또는 Claude + Codex 합의."""
 
     def __init__(self, home: Path, cfg: ClaudeConfig, codex_cfg: CodexConfig = None, server=None,
-                 enabled: bool = True, codex: bool = True, claude_exe: str = None, codex_exe: str = None):
+                 enabled: bool = True, codex: bool = True, claude_exe: str = None, codex_exe: str = None,
+                 ext_cfg: ExtConfig = None):
         self.home, self.cfg = home, cfg
+        self.ext = ext_cfg or ExtConfig()
         self.claude = ClaudeAgent(home, cfg, server, enabled, claude_exe)
         self.codex = CodexAgent(home, codex_cfg or CodexConfig(), server, enabled and codex, codex_exe)
 
@@ -403,17 +421,20 @@ class Council:
         return s
 
     # ---- 프롬프트
-    def cycle_prompt(self, market: str, phase: str, snapshot: dict, rules: str, closing: bool) -> str:
+    def cycle_prompt(self, market: str, phase: str, snapshot: dict, rules: str, closing: bool, deep: str = None) -> str:
         ex = {"KR": ("005930", 71200, 69900, 72300, 73800), "US": ("AAPL", 231.5, 226.8, 237.3, 241.0)}[market]
         swing = (',\n  {"action": "SWING", "symbol": "보유 종목", "reason": "오늘 팔지 않고 며칠 보유할 이유 (국장 15시 판단 때만)"}'
                  if closing and market == "KR" else "")
         answer = ANSWER.format(ex_sym=ex[0], ex_limit=ex[1], ex_stop=ex[2], ex_tp1=ex[3], ex_tp2=ex[4], swing=swing,
                                chase="0.5%" if market == "KR" else "0.8%")
+        if deep:
+            answer = DEEP.format(session={"pre": "미장 프리마켓", "after": "국장 애프터마켓"}.get(deep, deep),
+                                 extra=DEEP_EXTRA.get(deep, "")) + "\n" + answer
         return CYCLE.format(market=MARKET_NAME[market], phase=phase, now=now_kst().strftime("%Y-%m-%d %H:%M"),
                             tools=TOOLS_HINT, web="와 웹 검색" if self.cfg.web_search else "",
                             principles=PRINCIPLES, bot_does=BOT_DOES.format(rules=rules),
                             snapshot=json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"), default=str),
-                            timeout=self.cfg.cycle_timeout, answer=answer)
+                            timeout=self.ext.timeout if deep else self.cfg.cycle_timeout, answer=answer)
 
     def brief_prompt(self, market: str, snapshot: dict, open_at: str) -> str:
         focus = "외국인·기관 수급, 환율, 전날 미국장" if market == "KR" else "프리마켓 급등주와 이유, 오늘 경제지표·실적 일정"
@@ -438,20 +459,27 @@ class Council:
         res.parts = [first, res] if first else [res]
         return res
 
-    def cycle(self, market: str, phase: str, snapshot: dict, rules: str, closing: bool = False) -> AgentResult:
-        c = self.cfg
-        prompt = self.cycle_prompt(market, phase, snapshot, rules, closing)
+    def cycle(self, market: str, phase: str, snapshot: dict, rules: str, closing: bool = False,
+              deep: str = None) -> AgentResult:
+        """deep="pre"/"after": 정규장 밖 → Opus + high, Codex 도 high 로 깊게."""
+        c, e = self.cfg, self.ext
+        prompt = self.cycle_prompt(market, phase, snapshot, rules, closing, deep)
+        model, effort, timeout = (e.model, e.effort, e.timeout) if deep else (c.cycle_model, c.cycle_effort, c.cycle_timeout)
+        x_timeout = e.timeout if deep else self.codex.cfg.timeout
         use_codex = self.codex.available and not self.codex.cooling()
         box = {}
         th = None
         if use_codex:
-            th = threading.Thread(target=lambda: box.setdefault("x", self.codex.run(prompt, self.codex.cfg.timeout)),
-                                  daemon=True)
+            th = threading.Thread(target=lambda: box.setdefault("x", self.codex.run(
+                prompt, x_timeout, e.codex_effort if deep else None)), daemon=True)
             th.start()
-        cr = self.claude.run(prompt, c.cycle_model, c.cycle_effort, c.cycle_timeout, web=c.web_search)
+        cr = self.claude.run(prompt, model, effort, timeout, web=c.web_search)
+        if deep and not cr.ok and not cr.limit_hit and c.cycle_model != model:
+            self.claude.save_raw(market, "판단", cr)            # Opus 실패 → Sonnet 으로 한 번 더
+            cr = self.claude.run(prompt, c.cycle_model, "high", timeout, web=c.web_search)
         self.claude.save_raw(market, "판단", cr)
         if th:
-            th.join(self.codex.cfg.timeout + 30)
+            th.join(x_timeout + 30)
         xr: Optional[AgentResult] = box.get("x")
         if xr is not None:
             self.codex.save_raw(market, "판단", xr)

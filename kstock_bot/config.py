@@ -112,6 +112,29 @@ class CodexConfig:
 
 
 @dataclass
+class ExtConfig:
+    """정규장 밖 매매: 미장 프리마켓(한국 저녁) · 국장 애프터마켓(넥스트레이드 15:30~20:00).
+    거래가 적고 호가가 넓어서 위험 → 동시에 1종목, '아주 위험' 크기(1회 손실 1/4), 지정가만, 분석은 Opus 로 깊게."""
+    us_premarket: bool = True
+    kr_aftermarket: bool = True
+    interval_min: int = 20                # 판단 주기 (정규장보다 길게: 깊게 분석)
+    model: str = "opus"                   # 확장 세션 판단은 Opus + high (실패하면 cycle_model)
+    effort: str = "high"
+    codex_effort: str = "high"
+    timeout: int = 480
+    max_positions: int = 1                # 확장 세션에서는 한 번에 한 종목만
+    max_entries: int = 2                  # 한 세션에 최대 2번 진입 (첫 종목 정리 후 한 번 더)
+    us_first_min: int = 60                # 프리마켓 시작 후 60분은 진입 안 함 (거래가 너무 적음)
+    us_stop_before_open_min: int = 15     # 정규장 시작 15분 전부터 프리마켓 진입 안 함
+    us_min_dollar_volume: float = 1_000_000   # 프리마켓 거래대금 $1M 미만 거절
+    us_max_spread_pct: float = 0.008      # 프리마켓 호가 차이 0.8% 넘으면 거절
+    kr_first_min: int = 15                # 애프터마켓 15:45 부터
+    kr_last_entry_before_end_min: int = 60    # 19:00 이후 진입 안 함
+    kr_exit_before_end_min: int = 15      # 19:45 애프터 포지션 정리 (오버나이트 안 함)
+    sell_slip: float = 0.015              # 정규장 밖 매도는 시장가가 안 돼서 현재가 -1.5% 지정가로
+
+
+@dataclass
 class SwingConfig:
     min_pnl_pct: float = -0.005           # 스윙(국장만)은 손익 -0.5% 이상인 종목만
     min_close_location: float = 0.5       # 당일 고저 범위의 상단 50% 안
@@ -157,6 +180,7 @@ class Config:
     claude: ClaudeConfig = field(default_factory=ClaudeConfig)
     codex: CodexConfig = field(default_factory=CodexConfig)
     swing: SwingConfig = field(default_factory=SwingConfig)
+    ext: ExtConfig = field(default_factory=ExtConfig)
     markets: tuple = ("KR", "US")
     # 규칙 엔진·백테스트용
     risk: RiskConfig = field(default_factory=RiskConfig)

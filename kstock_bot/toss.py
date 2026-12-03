@@ -479,8 +479,14 @@ class TossBroker:
                            "quantity": str(int(qty)), "price": px_str(mk, limit_price)})
         return self._fill(self._finish(oid, wait_sec), "BUY")
 
-    def sell(self, code: str, qty: int, wait_sec: int = 30) -> Optional[Fill]:
-        oid = self._order({"symbol": code, "side": "SELL", "orderType": "MARKET", "quantity": str(int(qty))})
+    def sell(self, code: str, qty: int, wait_sec: int = 30, limit: float = None) -> Optional[Fill]:
+        """limit 을 주면 지정가 (정규장 밖은 시장가가 안 됨), 없으면 시장가."""
+        if limit:
+            mk = market_of(code)
+            oid = self._order({"symbol": code, "side": "SELL", "orderType": "LIMIT", "quantity": str(int(qty)),
+                               "price": px_str(mk, limit)})
+        else:
+            oid = self._order({"symbol": code, "side": "SELL", "orderType": "MARKET", "quantity": str(int(qty))})
         return self._fill(self._finish(oid, wait_sec), "SELL")
 
     # ---- 서버 조건주문 (자동 손절·익절)
