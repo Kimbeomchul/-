@@ -61,6 +61,8 @@ class SleeveState:
     positions: Dict[str, Position] = field(default_factory=dict)
     stopped_today: List[str] = field(default_factory=list)
     entries_today: int = 0
+    loss_streak: int = 0                # 연속 손절 횟수
+    cooldown_until: str = ""            # 연속 손절 쿨다운 끝나는 시각
 
     def new_day(self, day: str, budget: float) -> None:
         if day == self.day:
@@ -68,6 +70,7 @@ class SleeveState:
         self.day, self.start_budget = day, budget
         self.realized_today, self.target_hit, self.halted = 0.0, False, ""
         self.stopped_today, self.entries_today = [], 0
+        self.loss_streak, self.cooldown_until = 0, ""
         for p in self.positions.values():
             if p.mode == "SWING":
                 p.swing_days += 1
@@ -163,6 +166,10 @@ class Quote:
     leverage: Optional[float] = None
     suspended: bool = False
     atr_pct: Optional[float] = None             # 최근 10일 하루 평균 진폭 (고가-저가)/종가
+    day_high: Optional[float] = None            # 오늘 고가
+    prev_high: Optional[float] = None           # 전일 고가
+    vwap: Optional[float] = None                # 오늘 정규장 VWAP
+    book_ratio: Optional[float] = None          # 호가 매수잔량 / 매도잔량 (상위 5호가)
 
     @property
     def change(self) -> Optional[float]:
@@ -275,8 +282,6 @@ def plan_buy(req: dict, q: Quote, sleeve: SleeveState, scfg: SleeveConfig, uf: U
     day = sleeve.day_pct(prices)
     if day <= -scfg.daily_loss_limit:
         return no(f"오늘 손실 {day:+.2%} → 하루 손실 한도(-{scfg.daily_loss_limit:.0%}) 도달")
-    if sleeve.target_hit and day < scfg.target_floor:
-        return no(f"오늘 목표 달성 후 이익이 {day:+.2%} 로 밀림 → 번 돈 지키려고 신규 진입 중단")
     if sleeve.active_count() >= scfg.max_positions:
         return no(f"동시 보유 {scfg.max_positions}종목 꽉 참")
     if q.price <= 0:

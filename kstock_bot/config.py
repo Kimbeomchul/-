@@ -16,8 +16,8 @@ class SleeveConfig:
     max_positions: int = 2                # 동시 보유 최대 종목 수
     max_open_risk: float = 0.02           # 보유 중인 모든 종목이 동시에 손절돼도 운용 자금의 2% 이내
     daily_loss_limit: float = 0.02        # (오늘 시작 자금 대비) -2% 도달 → 그날 신규 진입 중단 (손실 최소화)
-    daily_target: float = 0.01            # 하루 목표 +1%
-    target_floor: float = 0.005           # 목표 달성 후 오늘 손익이 +0.5%까지 밀리면 그날 신규 진입 중단 (번 돈 지키기)
+    daily_target: float = 0.02            # 하루 목표 +2% (전체 시드 = 원화+달러 합산 기준)
+    target_floor: float = 0.01            # 목표 달성 후 전체 손익이 +1%까지 밀리면 그날 신규 진입 중단 (번 돈 지키기)
     after_target_size: float = 0.5        # 목표 달성 후 추가 진입은 수량 절반
     min_stop_pct: float = 0.012           # 손절폭 최소
     max_stop_pct: float = 0.035           # 손절폭 최대 (넘으면 이 값으로 좁힘)
@@ -158,6 +158,26 @@ class ScanConfig:
 
 
 @dataclass
+class GuardConfig:
+    """승률 보강: 따라 올리는 손절 · 장 분위기 · 연속 손절 쿨다운 · 일정 · 진입 확인."""
+    trail: bool = True                    # 1차 익절 후 손절가를 최근 분봉 저점 따라 계속 올림
+    trail_bars: int = 5                   # 최근 5개 1분봉(완성된 봉) 저점 바로 아래
+    trail_min_step: float = 0.003         # 0.3% 이상 올라갈 때만 다시 걸기 (주문 너무 자주 바꾸지 않게)
+    trail_gap: float = 0.004              # 현재가와 최소 0.4% 간격 (너무 바짝 붙이면 흔들기에 털림)
+    regime: bool = True                   # 장 분위기 필터
+    weak_index: float = -0.01             # 지수(코스피·코스닥 / 미장 QQQ·SPY) -1% 이하 → 수량 절반
+    bad_index: float = -0.02              # -2% 이하 → 신규 매수 중단
+    us_index: tuple = ("QQQ", "SPY")
+    loss_streak: int = 2                  # 연속 손절 2번이면
+    cooldown_min: int = 45                # 45분 쉼 (그 뒤 다시 2% 목표로)
+    max_entries_per_day: int = 12         # 시장별 하루 최대 매수 횟수
+    event_block_min: int = 20             # 경제지표·금리 발표 전후 20분 신규 매수 금지 (브리핑에서 Claude 가 일정 확인)
+    vwap_check: bool = True               # 정규장: VWAP 보다 0.3% 넘게 아래면 매수 안 함 (약세)
+    vwap_tol: float = 0.003
+    resistance_ratio: float = 0.4         # 1차 익절까지 거리의 40% 안에 당일·전일 고점(저항)이 있으면 매수 안 함
+
+
+@dataclass
 class SwingConfig:
     min_pnl_pct: float = -0.005           # 스윙(국장만)은 손익 -0.5% 이상인 종목만
     min_close_location: float = 0.5       # 당일 고저 범위의 상단 50% 안
@@ -205,6 +225,7 @@ class Config:
     swing: SwingConfig = field(default_factory=SwingConfig)
     ext: ExtConfig = field(default_factory=ExtConfig)
     scan: ScanConfig = field(default_factory=ScanConfig)
+    guard: GuardConfig = field(default_factory=GuardConfig)
     markets: tuple = ("KR", "US")
     # 규칙 엔진·백테스트용
     risk: RiskConfig = field(default_factory=RiskConfig)
