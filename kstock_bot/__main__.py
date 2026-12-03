@@ -1,19 +1,26 @@
-"""국장 매매 봇 실행.
+"""국장·미장 매매 봇 실행.
 
-  python -m kstock_bot --test              모의투자: 토스 실시간 시세 + 가짜돈 300만원 (실제 주문 없음)
-  python -m kstock_bot                     실거래: 토스증권 실제 계좌로 주문 (시작할 때 확인 입력 필요)
-  python -m kstock_bot --demo              키 없이 가짜 데이터로 하루 흐름만 시연
+  python -m kstock_bot --test              모의투자: 토스 실시간 시세 + 가짜돈 (원화 200만 → 국장, 100만원어치 달러 → 미장)
+  python -m kstock_bot                     실거래: 토스증권 실제 계좌 (원화 잔고 → 국장, 달러 잔고 → 미장)
+  python -m kstock_bot --demo              키 없이 가짜 데이터로 하루 흐름 시연 (몇 초)
 
-  python -m kstock_bot check               처음 한 번: 토스 키·허용 IP·계좌·Claude 연결 점검
+  python -m kstock_bot check               처음 한 번: 토스 키·계좌·미장 시세·Claude·Codex 연결 점검
   python -m kstock_bot status [--test]     잔고·손익 보기 (잔고.txt 내용 출력)
-  python -m kstock_bot collect             오늘 1분봉 저장 (봇이 매일 15:50에 자동 실행)
+  python -m kstock_bot collect             오늘 국장 1분봉 저장 (봇이 매일 자동 실행)
   python -m kstock_bot backfill --days 250 --top 200
-                                           과거 1분봉 받기 (거래대금 상위 200종목, 백테스트용)
+                                           과거 1분봉 받기 (백테스트용)
 
 옵션
-  --no-claude      Claude 판단 끄기 (규칙만 사용)
-  --reset          (--test 전용) 가짜돈 300만원으로 처음부터 다시 시작
-  --home 폴더      기록 저장 폴더 (기본: 사용자 폴더/kstock_bot_data)
+  --market kr|us|all   어느 시장을 돌릴지 (기본 all)
+  --interval 분        Claude 판단 주기 (기본 15분)
+  --no-claude          판단 끄기 (신규 매수 없음, 보유 종목 손절·익절만 관리)
+  --no-codex           Codex 두 번째 의견 끄기 (Claude 혼자 판단)
+  --adopt              원래 갖고 있던(봇이 안 산) 종목도 봇이 손절·익절 걸고 관리
+  --reset              (--test 전용) 가짜돈으로 처음부터 다시 시작
+  --home 폴더          기록 저장 폴더 (기본: 사용자 폴더/kstock_bot_data)
+
+껐다 켜도 이어서 진행한다: 실제(모의) 잔고·보유를 확인하고, 꺼져 있던 동안 체결된 손절·익절을 반영하고,
+토스 서버에 손절·익절 주문이 살아 있는지 확인해서 없으면 다시 건다.
 """
 import argparse
 import os
@@ -57,39 +64,44 @@ def _toss():
     return client, TossMarket(client)
 
 
-def _confirm_real(cfg: Config) -> None:
-    print("=" * 60)
+def _confirm_real(cfg: Config, broker) -> None:
+    from .px import money
+    print("=" * 64)
     print("⚠️  실거래 모드: 토스증권 실제 계좌에서 실제 돈으로 주문합니다.")
-    print(f"   자금 기준 {cfg.risk.capital:,}원 · 1회 최대 손실 약 {cfg.risk.capital * cfg.risk.risk_per_trade:,.0f}원"
-          f" · 하루 손실 한도 {cfg.risk.capital * cfg.risk.daily_loss_limit:,.0f}원")
-    print("   봇이 산 종목만 관리하며, 기존에 갖고 계신 종목은 건드리지 않습니다.")
+    for mk in cfg.markets:
+        s = cfg.sleeve(mk)
+        cur = "KRW" if mk == "KR" else "USD"
+        try:
+            cash = broker.cash(mk)
+        except Exception as e:
+            print(f"   {mk}: 잔고 조회 실패 ({e})")
+            continue
+        b = cash * s.use_pct
+        print(f"   {'국장(원화)' if mk == 'KR' else '미장(달러)'} 주문 가능 {money(cur, cash)} → 운용 {money(cur, b)}"
+              f" · 1회 최대 손실 약 {money(cur, b * s.risk_per_trade)} · 하루 손실 한도 {money(cur, b * s.daily_loss_limit)}")
+    print("   미장은 달러 잔고로만 삽니다 (자동 환전 안 함 → 토스 앱에서 미리 달러로 바꿔두세요).")
+    print("   봇이 산 종목만 관리합니다. 원래 갖고 있던 종목은 --adopt 를 줘야만 손절·익절을 겁니다.")
     print("   모의투자로 먼저 확인하려면 Ctrl+C 후 --test 로 실행하세요.")
-    print("=" * 60)
+    print("=" * 64)
     if input("계속하려면 '실거래' 라고 입력하세요: ").strip() != "실거래":
         raise SystemExit("취소했습니다.")
 
 
-def run_demo(cfg: Config) -> None:
+def build(market, broker, cfg: Config, home: Path, args, title: str = "", paper_start=None):
+    """봇 + 로컬 데이터 API + 판단자(Claude, Codex) 연결."""
+    from .agent import Council
+    from .api import ToolServer
     from .bot import Bot
-    from .broker import PaperBroker
-    from .data import DemoMarket
-    from .judge import ClaudeJudge
-    home = Path(tempfile.mkdtemp(prefix="kstock_demo_")) / "test"
-    now = datetime.now().replace(hour=10, minute=0, second=0, microsecond=0)
-    market = DemoMarket(now=now)
-    bot = Bot(market, PaperBroker(market, home, cfg.risk.capital), cfg, home, ClaudeJudge(home, enabled=False),
-              title="데모 (가짜 데이터)")
-    bot.premarket()
-    bot.scan()
-    bot.monitor()
-    bot.swing_check()
-    bot.summary()
-    print(f"\n데모 기록 폴더: {home}  (잔고.txt / 거래내역.txt)")
+    from .tools import Tools
+    bot = Bot(market, broker, cfg, home, None, title=title, paper_start=paper_start)
+    server = ToolServer(Tools(bot), log=lambda m: print(m, flush=True)).start()
+    bot.agent = Council(home, cfg.claude, cfg.codex, server, enabled=not args.no_claude, codex=not args.no_codex)
+    return bot, server
 
 
-def run_check(client, market, cfg: Config, home: Path) -> None:
-    from .judge import ClaudeJudge
+def run_check(client, market, cfg: Config, args) -> None:
     from .net import now_kst
+    from .px import money
     from .toss import TossBroker
 
     def step(name, fn):
@@ -102,43 +114,84 @@ def run_check(client, market, cfg: Config, home: Path) -> None:
 
     print(f"점검 ({now_kst():%Y-%m-%d %H:%M} KST)")
     ok = step("토큰 발급 (키·허용 IP)", lambda: "성공" if client.token() else "실패")
+    b = TossBroker(client, market)
     if ok:
-        step("시세", lambda: f"삼성전자 현재가 {market.last_price('005930'):,.0f}원")
+        step("국장 시세", lambda: f"삼성전자 {market.last_price('005930'):,.0f}원")
+        step("미장 시세", lambda: f"AAPL ${market.last_price('AAPL'):,.2f}")
         step("지수", lambda: f"KOSPI {market.index_change('KOSPI'):+.2%}")
-        step("1분봉", lambda: f"오늘 {len(market.minute_raw('005930'))}개")
-        step("오늘 장 열림", lambda: "예" if market.is_open_day() else "휴장")
+        step("국장 1분봉", lambda: f"최근 {len(market.minutes('005930', 30))}개")
+        step("미장 1분봉", lambda: f"최근 {len(market.minutes('AAPL', 30))}개")
+        for mk in ("KR", "US"):
+            step(f"{'국장' if mk == 'KR' else '미장'} 장 운영 정보", lambda mk=mk: _session_text(market, mk))
+        step("환율", lambda: f"1달러 = {market.fx_rate():,.1f}원")
         step("계좌", lambda: f"accountSeq {client.account()}")
-        b = TossBroker(client, market)
-        step("매수 가능 금액 (실거래용)", lambda: f"{b.cash():,.0f}원")
-    j = ClaudeJudge(home, model=cfg.claude_model)
-    print(f"  {'✅' if j.available else '⚠️'} Claude 판단: {j.status}")
-    if j.available:
-        import subprocess
-        try:
-            r = subprocess.run([j.exe, "-p", "--model", cfg.claude_model], input="'OK' 두 글자만 답해", capture_output=True,
-                               text=True, encoding="utf-8", timeout=90)
-            print(f"     응답: {r.stdout.strip()[:60] or r.stderr.strip()[:120]}")
-        except Exception as e:
-            print(f"     응답 실패: {e} (claude 에 로그인했는지 확인: 터미널에서 claude 실행)")
+        step("원화 주문 가능", lambda: money("KRW", b.cash("KR")))
+        step("달러 주문 가능", lambda: money("USD", b.cash("US")) + " (0이면 미장 매수 안 됨 → 토스 앱에서 환전)")
+        step("수수료율", lambda: ", ".join(f"{k} {v:.3%}" for k, v in b.fee_rates().items()) or "조회 안 됨 (기본값 사용)")
+        step("보유 종목", lambda: ", ".join(f"{v['name']} {v['qty']:g}주" for v in b.positions().values()) or "없음")
+        step("서버 조건주문(손절·익절)", lambda: f"진행 중 {len(b.open_conditionals())}건")
+    # 판단 모델 연결 (실제로 도구를 한 번 불러보게 함)
+    home = Path(tempfile.mkdtemp(prefix="kstock_check_"))
+    bot, server = build(market, b, cfg, home, args, title="점검")
+    ag = bot.agent
+    print(f"  ℹ️ 판단: {ag.status}")
+    prompt = ('kstock MCP 도구 get_account 를 딱 한 번 호출해서, 결과의 KR cash 와 US cash 를 '
+              '{"ok": true, "krw": 숫자, "usd": 숫자} JSON 으로만 답해. 다른 도구·파일·명령은 쓰지 마.')
+    if ag.claude.available:
+        print("  … Claude 연결 확인 중 (최대 3분)")
+        r = ag.claude.run(prompt, cfg.claude.cycle_model, "low", 180, web=False)
+        _report("Claude", r)
+    if ag.codex.available:
+        print("  … Codex 연결 확인 중 (최대 3분)")
+        r = ag.codex.run(prompt, 180)
+        _report("Codex", r)
+    server.stop()
+
+
+def _session_text(market, mk: str) -> str:
+    from .sessions import SessionClock
+    s = SessionClock(market, (mk,)).session(mk)
+    return f"다음 정규장 {s.open:%m-%d %H:%M} ~ {s.close:%m-%d %H:%M} (한국시간)" if s else "24시간 안에 장 없음 (휴장)"
+
+
+def _report(name: str, r) -> None:
+    if r.ok and "get_account" in r.tools:
+        print(f"  ✅ {name}: 도구 호출 성공 ({r.seconds:.0f}초) → {r.data}")
+    elif r.ok:
+        print(f"  ⚠️ {name}: 답은 왔지만 도구를 안 씀 ({r.data}) — 도구 연결 확인 필요")
+    else:
+        hint = " (터미널에서 claude 를 실행해 로그인했는지 확인)" if name == "Claude" else \
+            " (터미널에서 codex 를 실행해 ChatGPT 로그인했는지 확인)"
+        print(f"  ❌ {name}: {r.error}{hint}")
 
 
 def main() -> None:
     _utf8_console()
     _load_env_file()
-    ap = argparse.ArgumentParser(description="국장 매매 봇")
+    ap = argparse.ArgumentParser(description="국장·미장 매매 봇 (판단: Claude + Codex)")
     ap.add_argument("command", nargs="?", default="run", choices=["run", "check", "status", "collect", "backfill"])
-    ap.add_argument("--test", action="store_true", help="모의투자 (가짜돈 300만원, 실제 주문 없음)")
+    ap.add_argument("--test", action="store_true", help="모의투자 (가짜돈, 실제 주문 없음)")
     ap.add_argument("--demo", action="store_true", help="키 없이 가짜 데이터로 시연")
-    ap.add_argument("--no-claude", action="store_true", help="Claude 판단 끄기")
+    ap.add_argument("--market", choices=["kr", "us", "all"], default="all", help="돌릴 시장")
+    ap.add_argument("--interval", type=int, default=0, help="판단 주기(분), 기본 15")
+    ap.add_argument("--no-claude", action="store_true", help="판단 끄기")
+    ap.add_argument("--no-codex", action="store_true", help="Codex 두 번째 의견 끄기")
+    ap.add_argument("--adopt", action="store_true", help="원래 갖고 있던 종목도 봇이 관리")
     ap.add_argument("--reset", action="store_true", help="모의투자 기록 초기화")
     ap.add_argument("--days", type=int, default=250, help="backfill 일수")
     ap.add_argument("--top", type=int, default=200, help="collect/backfill 대상: 거래대금 상위 몇 종목")
     ap.add_argument("--home", default=str(Path.home() / "kstock_bot_data"))
     args = ap.parse_args()
     cfg = Config()
+    if args.market != "all":
+        cfg.markets = (args.market.upper(),)
+    if args.interval:
+        cfg.claude.interval_min = max(5, args.interval)
 
     if args.demo:
-        return run_demo(cfg)
+        from .demo import run_demo
+        run_demo()
+        return
 
     root = Path(args.home)
     home = root / ("test" if args.test else "real")
@@ -155,12 +208,12 @@ def main() -> None:
         backup = root / f"test_backup_{datetime.now():%Y%m%d_%H%M%S}"
         shutil.move(str(home), str(backup))
         home.mkdir(parents=True)
-        print(f"모의투자 기록을 {backup} 로 옮기고 300만원으로 새로 시작합니다.")
+        print(f"모의투자 기록을 {backup} 로 옮기고 처음부터 새로 시작합니다.")
 
     client, market = _toss()
 
     if args.command == "check":
-        return run_check(client, market, cfg, home)
+        return run_check(client, market, cfg, args)
 
     if args.command in ("collect", "backfill"):
         from .collector import backfill, collect_day, liquid_codes
@@ -173,20 +226,29 @@ def main() -> None:
             backfill(market, codes, root, args.days)
         return
 
-    from .bot import Bot
-    from .judge import ClaudeJudge
-    judge = ClaudeJudge(home, model=cfg.claude_model, timeout=cfg.claude_timeout, enabled=not args.no_claude)
     if args.test:
         from .broker import PaperBroker
-        broker = PaperBroker(market, home, cfg.risk.capital)
+        usd = 0.0
+        if not (home / "paper_cash.json").exists():
+            try:
+                usd = round(cfg.paper.usd_in_krw / market.fx_rate(), 2)
+            except Exception as e:
+                usd = round(cfg.paper.usd_in_krw / 1400, 2)
+                print(f"(환율 조회 실패 → 1달러=1,400원으로 계산: {e})")
+        broker = PaperBroker(market, home, cfg.paper.krw, usd)
+        title, start = "모의투자 (가짜돈)", broker.start
     else:
         from .toss import TossBroker
-        _confirm_real(cfg)
         broker = TossBroker(client, market)
+        _confirm_real(cfg, broker)
+        title, start = "실거래", None
+    bot, server = build(market, broker, cfg, home, args, title=title, paper_start=start)
     try:
-        Bot(market, broker, cfg, home, judge).run_forever()
+        bot.run_forever(adopt=args.adopt)
     except KeyboardInterrupt:
-        print("\n종료합니다. 보유 종목은 다음 실행 때 이어서 관리합니다.")
+        print("\n종료합니다. 다음에 켜면 계좌를 확인하고 이어서 진행합니다 (서버에 걸린 손절·익절은 그대로 유지).")
+    finally:
+        server.stop()
 
 
 if __name__ == "__main__":

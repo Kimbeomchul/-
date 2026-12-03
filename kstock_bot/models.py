@@ -60,19 +60,52 @@ class Signal:
 class Position:
     code: str
     name: str
-    entry: float
+    entry: float                   # 평균 체결가
     qty: int
     stop: float
     tp1: float
     tp2: float
-    opened: str                    # ISO datetime
-    mode: str = "DAY"              # DAY / SWING
+    opened: str                    # ISO datetime (한국시간)
+    mode: str = "DAY"              # DAY: 당일 정리 / SWING: 며칠 보유(국장) / KEEP: 원래 갖고 있던 종목을 봇이 관리(--adopt)
     tp1_done: bool = False
     swing_days: int = 0
     cost_basis: float = 0.0        # 1주당 실제 들어간 돈 (수수료 포함). 손익 계산용
+    market: str = "KR"             # KR / US
+    risk: str = "normal"           # normal / high / very_high
+    tp1_qty: int = 0               # 1차 익절 때 팔 수량
+    orders: list = field(default_factory=list)   # 서버에 걸린 조건주문(OCO) [{id, qty, tp}]
+    guard: str = "server"          # server: 토스 조건주문이 손절·익절 / local: 봇이 가격 보고 직접 매도 / paper: 모의
+    reason: str = ""
+    last_check: str = ""           # 모의 체결: 마지막으로 분봉을 확인한 시각
+    seen: list = field(default_factory=list)     # 이미 장부에 반영한 체결 주문 ID
+
+    @property
+    def currency(self) -> str:
+        return "KRW" if self.market == "KR" else "USD"
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Position":
+        known = {k: v for k, v in d.items() if k in cls.__dataclass_fields__}
+        return cls(**known)
+
+
+@dataclass
+class Fill:
+    side: str            # BUY / SELL
+    code: str
+    qty: int
+    price: float         # 체결가
+    cost: float          # 수수료+세금
+    net: float           # 매수: 실제 나간 돈 / 매도: 실제 들어온 돈 (해당 통화)
+    order_id: str = ""
+    market: str = "KR"
+
+    @property
+    def currency(self) -> str:
+        return "KRW" if self.market == "KR" else "USD"
 
 
 @dataclass

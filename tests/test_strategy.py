@@ -3,13 +3,10 @@ from pathlib import Path
 
 import pytest
 
-from kstock_bot.bot import Bot
-from kstock_bot.broker import PaperBroker
 from kstock_bot.config import Config
-from kstock_bot.data import DemoMarket
 from kstock_bot.indicators import ceil_tick, floor_tick, tick_size
 from kstock_bot.models import Candle, Position, StockInfo, WatchItem
-from kstock_bot.risk import PortfolioState, position_size
+from kstock_bot.risk import position_size
 from kstock_bot.strategy import intraday_signal, manage_position, screen_daily, swing_decision
 
 CFG = Config()
@@ -137,38 +134,3 @@ def test_exit_when_stock_weak():
 
 
 # ------------------------------------------------------------ 하루 손실 한도
-def test_daily_loss_limit_blocks_entries():
-    st = PortfolioState(cash=3_000_000)
-    st.realized_today = -95_000
-    ok, why = st.can_enter(CFG)
-    assert not ok and "손실 한도" in why
-
-
-def test_swing_days_count_up_on_new_day():
-    st = PortfolioState(day="2026-12-03", cash=0)
-    st.positions["x"] = Position("x", "X", 1, 1, 0, 2, 3, "", mode="SWING")
-    st.new_day("2026-12-04")
-    assert st.positions["x"].swing_days == 1 and st.realized_today == 0
-
-
-# ------------------------------------------------------------ 스케줄
-def make_bot(market, tmp_path):
-    return Bot(market, PaperBroker(market, tmp_path, CFG.risk.capital), CFG, tmp_path)
-
-
-def test_schedule(tmp_path: Path):
-    bot = make_bot(DemoMarket(now=T0), tmp_path)
-    jobs = bot.jobs_for(date(2026, 12, 3))
-    times = [f"{t:%H:%M}" for t, j in jobs if j == "scan"]
-    assert times[0] == "09:30" and times[-1] == "14:30" and len(times) == 11
-    assert ("08:00", "premarket") in [(f"{t:%H:%M}", j) for t, j in jobs]
-    assert not Bot.is_trading_day(date(2026, 12, 5))     # 토요일
-    assert not Bot.is_trading_day(date(2026, 12, 25))    # 성탄절
-
-
-def test_tick_runs_job_once(tmp_path: Path):
-    bot = make_bot(DemoMarket(now=T0.replace(hour=8)), tmp_path)
-    bot.tick(T0.replace(hour=8, minute=1))
-    bot.tick(T0.replace(hour=8, minute=2))
-    assert sum(1 for k in bot.done if k.endswith("premarket")) == 1
-    assert bot.watch

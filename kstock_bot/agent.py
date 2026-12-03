@@ -1,0 +1,497 @@
+"""판단 모델 — API 키 없이 구독형 CLI 를 사용한다.
+
+  Claude : Claude Pro 구독의 Claude Code (`claude -p`)          ← 주 판단
+  Codex  : ChatGPT 구독의 OpenAI Codex CLI (`codex exec`)      ← 설치돼 있으면 두 번째 의견
+
+모델 선택 (Claude)
+  - 매 주기 판단 (하루 수십 번): Sonnet. Pro 사용 한도를 Opus 보다 훨씬 덜 쓰고 빨라서 장중 판단에 맞음.
+    매수 수량·손절폭·손실 한도는 봇이 강제하므로, 주기 판단에 Opus 급 깊이까지는 필요 없다.
+  - 장 시작 전 브리핑 (시장당 하루 1번): Opus. 오늘 계획·관심 종목을 깊게 짜는 데만 사용. 실패하면 Sonnet.
+  config.py 의 ClaudeConfig / CodexConfig 에서 바꿀 수 있다.
+
+두 모델 모두 같은 질문을 동시에 받고, kstock MCP 도구로 시세·분봉·수급·계좌를 직접 조회한 뒤 JSON 주문안을 낸다.
+Codex 가 있으면 둘이 같은 매매를 말할 때만 실행한다 (consensus.py). 봇은 그 주문안을 위험 규칙으로 다시 검사한다.
+응답이 없거나 실패하면 그 주기는 신규 매수 없이 넘어간다
+(보유 종목의 손절·익절은 토스 서버 조건주문 / 봇이 모델과 상관없이 처리).
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import List, Optional
+
+from .config import ClaudeConfig, CodexConfig
+from .consensus import merge, risk_reducing_only
+from .net import KST, now_kst
+
+MARKET_NAME = {"KR": "국장(한국)", "US": "미장(미국)"}
+MCP_SERVER = str(Path(__file__).resolve().with_name("mcp_server.py"))
+
+PRINCIPLES = """## 내 매매 원칙 (꼭 지켜)
+1. 하루 최소 1%는 먹는다는 마인드 — 하지만 억지 매매 금지. 좋은 자리가 없으면 아무것도 안 사는 게 정답이다.
+   오늘 목표(+1%)를 이미 달성했으면 훨씬 까다롭게 고르고, 번 돈을 지키는 쪽을 우선한다.
+2. 손실은 최소화 — 손절가는 차트 근거(직전 저점, VWAP·돌파 가격 바로 아래) 바로 밑에 둔다. 애매하면 들어가지 않는다.
+3. 너무 위험한 종목(급등 중인 테마주, 소형주, 호가 얇은 종목, 뉴스 불확실)은 risk 를 "high"/"very_high" 로 → 봇이 소액만 산다."""
+
+BOT_DOES = """## 봇이 자동으로 하는 것 (너는 신경 안 써도 됨)
+- 수량 계산: 그 시장 잔고(국장=원화, 미장=달러)의 % 로 계산. 1회 손실은 잔고의 1% (위험 등급이 높으면 1/2, 1/4)
+- 매수 체결 즉시 손절가·1차 익절가(절반)·2차 익절가(나머지) 매도 주문을 토스 서버에 걸어둠
+- 1차 익절 체결되면 남은 물량 손절가를 본전으로 자동 상향
+- 국장 15:15 / 미장 마감 10분 전 당일 포지션 정리. 하루 손실 -2% 면 그날 신규 진입 중단
+- 다른 AI 도 같은 질문을 받는다. 둘이 같은 매매를 말할 때만 실행되니, 확신이 있을 때만 제안해라
+- 규칙 위반 주문은 고쳐서 실행하거나 거절: {rules}"""
+
+ANSWER = """## 답 형식 — JSON 객체 하나만 출력 (앞뒤 설명 금지)
+{{"summary": "지금 시장 판단 한두 줄",
+ "actions": [
+  {{"action": "BUY", "symbol": "{ex_sym}", "limit": {ex_limit}, "stop": {ex_stop}, "tp1": {ex_tp1}, "tp2": {ex_tp2}, "risk": "normal", "reason": "근거 한 줄"}},
+  {{"action": "SELL", "symbol": "보유 종목", "reason": "지금 바로 전량 매도해야 하는 이유"}},
+  {{"action": "ADJUST", "symbol": "보유 종목", "stop": 0, "tp2": 0, "reason": "손절가 올리기 / 2차 익절가 변경 (안 바꾸는 값은 빼기)"}}{swing}
+ ],
+ "watch": ["다음 주기에 다시 볼 종목·조건 메모"]}}
+살 게 없고 보유 종목도 그대로 두면 "actions": [] 로 답한다. limit 은 현재가 이하~현재가 +{chase} 이내 지정가."""
+
+TOOLS_HINT = ("kstock MCP 도구 (get_account, market_overview, rankings, flow_rankings, quotes, candles, stock_info, "
+              "investor_flows, orderbook, news, check_order — 모두 읽기 전용)")
+
+CYCLE = """너는 내 주식 단타 매매를 맡은 트레이더다. 지금은 {market} {phase} (한국시간 {now}).
+로컬 봇이 {tools}로 시세·분봉·수급·계좌를 제공하고, 최종 답(JSON)대로 주문한다.
+파일을 읽거나 명령을 실행하지 말고 이 도구{web}만 써라.
+
+{principles}
+
+{bot_does}
+
+## 지금 상황 (봇이 미리 모은 정보)
+{snapshot}
+
+## 진행 방법
+- 위 정보로 부족한 것만 도구로 확인한다. 도구는 많아야 8~10번 (전체 {timeout}초 안에 끝내야 함).
+- 신규 매수 후보는 candles(5m)로 추세·VWAP 위치·거래량을 본다.
+  국장: investor_flows(외국인·기관 수급), news. 미장: orderbook(호가 차이), 웹 검색으로 급등 이유/유상증자(offering) 확인.
+- 매수하기 전에 check_order 로 수량·거절 여부를 확인하면 좋다.
+- 보유 종목은 손절·익절이 이미 걸려 있다. 추세가 꺾였거나 악재가 나왔을 때만 SELL, 수익 보호가 필요하면 ADJUST 로 손절가를 올린다.
+  mode 가 KEEP 인 종목은 원래 갖고 있던 종목이라 당일 정리하지 않는다 (손절·익절은 걸려 있음).
+
+{answer}
+"""
+
+BRIEF = """너는 내 주식 단타 매매를 맡은 트레이더다. 지금은 {market} 장 시작 전 브리핑 시간이다 (한국시간 {now}, 개장 {open_at}).
+오늘 하루 계획을 세워라. 장중에는 {interval}분마다 이 계획을 참고해서 매매한다.
+로컬 봇의 {tools}를 쓸 수 있다. 파일을 읽거나 명령을 실행하지 마라.
+
+{principles}
+
+## 지금 상황
+{snapshot}
+
+## 할 일
+- 시장 분위기 (전일 흐름, {focus})
+- 오늘 주목할 테마·섹터, 관심 종목 5~10개 (종목코드, 이유, 어떤 모양이면 진입할지)
+- 오늘 피해야 할 것 (악재 종목, 위험한 일정)
+- 도구는 15번 이내{web}.
+
+## 답 형식 — JSON 객체 하나만
+{{"plan": "오늘 계획 3~6줄", "watch": [{{"symbol": "", "name": "", "why": "", "entry_idea": ""}}], "avoid": ["..."]}}
+"""
+
+DENY = ["Bash", "Edit", "Write", "Read", "Glob", "Grep", "NotebookEdit", "WebFetch", "Task", "Agent", "TodoWrite"]
+
+
+@dataclass
+class AgentResult:
+    ok: bool
+    data: dict = field(default_factory=dict)
+    text: str = ""
+    error: str = ""
+    model: str = ""
+    seconds: float = 0.0
+    limit_hit: bool = False
+    tools: List[str] = field(default_factory=list)
+    notes: List[str] = field(default_factory=list)       # 두 모델 합의 메모
+    who: str = "claude"
+
+
+def extract_json(text: str) -> Optional[dict]:
+    """답에서 JSON 객체 꺼내기 (코드블록·앞뒤 설명이 섞여 있어도)."""
+    text = (text or "").strip()
+    cands = [text]
+    cands += re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.S)
+    m = re.search(r"\{.*\}", text, re.S)
+    if m:
+        cands.append(m.group(0))
+    for c in cands:
+        try:
+            d = json.loads(c)
+            if isinstance(d, dict):
+                return d
+        except ValueError:
+            continue
+    return None
+
+
+def parse_reset(text: str, now: datetime) -> datetime:
+    """사용 한도 메시지에서 풀리는 시각 추정. 모르면 30분 뒤."""
+    m = re.search(r"\|(\d{10})\b", text)
+    if m:
+        return datetime.fromtimestamp(int(m.group(1)), KST).replace(tzinfo=None)
+    m = re.search(r"(?:resets?|try again)\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)", text, re.I)
+    if m:
+        h, mi = int(m.group(1)) % 12, int(m.group(2) or 0)
+        h += 12 if m.group(3).lower() == "pm" else 0
+        t = now.replace(hour=h, minute=mi, second=0, microsecond=0)
+        return t if t > now else t + timedelta(days=1)
+    m = re.search(r"try again in\s+((?:\d+\s*(?:days?|hours?|hrs?|minutes?|mins?|h|m)\s*,?\s*(?:and\s*)?)+)", text, re.I)
+    if m:
+        delta = timedelta()
+        for n, unit in re.findall(r"(\d+)\s*(days?|hours?|hrs?|minutes?|mins?|h|m)\b", m.group(1), re.I):
+            u = unit.lower()
+            delta += timedelta(days=int(n)) if u.startswith("d") else \
+                timedelta(hours=int(n)) if u.startswith("h") else timedelta(minutes=int(n))
+        if delta:
+            return now + delta + timedelta(minutes=1)
+    return now + timedelta(minutes=30)
+
+
+LIMIT_RE = re.compile(r"(usage limit|rate limit|limit reached|hit your limit|limit ·|limit∙|resets? (at )?\d|quota"
+                      r"|try again (in|at) \d)", re.I)
+
+
+class CliAgent:
+    """구독형 CLI 하나 (Claude Code 또는 Codex)."""
+    who = ""
+    exe_name = ""
+
+    def __init__(self, home: Path, server=None, enabled: bool = True, exe: str = None):
+        self.home, self.server = home, server
+        self.exe = (exe or shutil.which(self.exe_name)) if enabled else None
+        self.enabled = enabled
+        self.cooldown_until: Optional[datetime] = None
+        self.minimal_flags = False
+        self.log = home / "claude_판단.txt"
+        self.raw_dir = home / "claude_기록"
+
+    @property
+    def available(self) -> bool:
+        return self.exe is not None
+
+    def cooling(self, now: datetime = None) -> bool:
+        return bool(self.cooldown_until and (now or now_kst()) < self.cooldown_until)
+
+    def _calls_reset(self) -> None:
+        if self.server:
+            self.server.calls[self.who] = []
+
+    def _calls(self) -> List[str]:
+        return list(self.server.calls.get(self.who, [])) if self.server else []
+
+    def _exec(self, cmd: List[str], prompt: str, timeout: int, model: str):
+        """(CompletedProcess 또는 None, 실패 AgentResult 또는 None, 걸린 시간)"""
+        t0 = time.time()
+        self._calls_reset()
+        try:
+            r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                               timeout=timeout, cwd=str(self.home), env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+            return r, None, time.time() - t0
+        except subprocess.TimeoutExpired:
+            return None, AgentResult(False, error=f"{timeout}초 안에 답이 없음", model=model, seconds=time.time() - t0,
+                                     who=self.who, tools=self._calls()), time.time() - t0
+        except OSError as e:
+            return None, AgentResult(False, error=f"실행 실패: {e}", model=model, seconds=time.time() - t0,
+                                     who=self.who), time.time() - t0
+
+    def _finish(self, res: AgentResult, text: str, failed: bool, err: str) -> AgentResult:
+        res.text = text
+        if failed:
+            res.error = str(text or err or "실패")[:300]
+            if LIMIT_RE.search(f"{text} {err}"):
+                res.limit_hit = True
+                self.cooldown_until = parse_reset(f"{text} {err}", now_kst())
+            return res
+        data = extract_json(text)
+        if data is None:
+            res.error = "답에서 JSON 을 찾지 못함"
+            return res
+        res.ok, res.data = True, data
+        return res
+
+    def write_log(self, market: str, kind: str, res: AgentResult) -> None:
+        t = now_kst()
+        head = (f"{t:%Y-%m-%d %H:%M}  [{market} {kind} · {self.who}] {res.model} {res.seconds:.0f}초 · "
+                f"도구 {len(res.tools)}회")
+        with self.log.open("a", encoding="utf-8") as f:
+            if not res.ok:
+                f.write(f"{head}  ❌ {res.error}\n")
+            else:
+                d = res.data
+                f.write(f"{head}  {d.get('summary') or d.get('plan', '')}\n".replace("\n\n", "\n"))
+                for a in d.get("actions", []) or []:
+                    f.write(f"      → {json.dumps(a, ensure_ascii=False)}\n")
+        self.raw_dir.mkdir(exist_ok=True)
+        with (self.raw_dir / f"{t:%Y%m%d}.jsonl").open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"time": t.isoformat(timespec="seconds"), "market": market, "kind": kind, "who": self.who,
+                                "model": res.model, "ok": res.ok, "seconds": round(res.seconds, 1),
+                                "tools": res.tools, "error": res.error, "text": res.text[:20000]},
+                               ensure_ascii=False) + "\n")
+
+
+class ClaudeAgent(CliAgent):
+    who, exe_name = "claude", "claude"
+
+    def __init__(self, home: Path, cfg: ClaudeConfig, server=None, enabled: bool = True, exe: str = None):
+        super().__init__(home, server, enabled, exe)
+        self.cfg = cfg
+        self.mcp_path = home / "mcp_kstock.json"
+
+    def write_mcp_config(self) -> Path:
+        cfg = {"mcpServers": {"kstock": {
+            "type": "stdio", "command": sys.executable, "args": [MCP_SERVER],
+            "env": {"KSTOCK_API": self.server.url if self.server else "", "KSTOCK_TOKEN": self.server.token if self.server else "",
+                    "KSTOCK_AGENT": "claude", "PYTHONIOENCODING": "utf-8"}}}}
+        self.mcp_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        return self.mcp_path
+
+    def command(self, model: str, effort: str, web: bool) -> List[str]:
+        cmd = [self.exe, "-p", "--output-format", "json", "--model", model,
+               "--mcp-config", str(self.write_mcp_config()), "--strict-mcp-config"]
+        allowed = ["mcp__kstock"] + (["WebSearch"] if web else [])
+        if self.minimal_flags:                                  # 예전 버전 Claude Code 호환
+            return cmd + ["--disallowedTools", *DENY, "--allowedTools", *allowed]
+        return cmd + ["--effort", effort, "--tools", "WebSearch" if web else "", "--permission-mode", "dontAsk",
+                      "--no-session-persistence", "--allowedTools", *allowed]
+
+    def run(self, prompt: str, model: str, effort: str, timeout: int, web: bool) -> AgentResult:
+        if not self.exe:
+            return AgentResult(False, error="Claude Code 없음", who=self.who)
+        r, fail, sec = self._exec(self.command(model, effort, web), prompt, timeout, model)
+        if fail:
+            return fail
+        out, err = (r.stdout or "").strip(), (r.stderr or "").strip()
+        if not self.minimal_flags and re.search(r"unknown option|error: option|invalid.*(argument|choice)", err, re.I):
+            self.minimal_flags = True                           # 오래된 Claude Code → 기본 옵션만으로 다시
+            return self.run(prompt, model, effort, timeout, web)
+        try:
+            env = json.loads(out) if out.startswith("{") else {"result": out, "is_error": r.returncode != 0}
+        except ValueError:
+            env = {"result": out, "is_error": True}
+        res = AgentResult(False, model=model, seconds=sec, tools=self._calls(), who=self.who)
+        text = str(env.get("result") or "")
+        failed = bool(env.get("is_error")) or r.returncode != 0
+        return self._finish(res, text, failed, err or str(env.get("subtype") or f"종료 코드 {r.returncode}"))
+
+
+class CodexAgent(CliAgent):
+    who, exe_name = "codex", "codex"
+
+    def __init__(self, home: Path, cfg: CodexConfig, server=None, enabled: bool = True, exe: str = None):
+        super().__init__(home, server, enabled and cfg.enabled, exe)
+        self.cfg = cfg
+
+    @property
+    def model_name(self) -> str:
+        return self.cfg.model or "codex"
+
+    def command(self, out_file: Path) -> List[str]:
+        c = self.cfg
+        env = {"KSTOCK_API": self.server.url if self.server else "", "KSTOCK_TOKEN": self.server.token if self.server else "",
+               "KSTOCK_AGENT": "codex", "PYTHONIOENCODING": "utf-8"}
+        if os.environ.get("SYSTEMROOT"):                        # 윈도우에서 파이썬이 뜨려면 필요
+            env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
+        toml_env = "{" + ", ".join(f"{k}={json.dumps(v)}" for k, v in env.items()) + "}"
+        cmd = [self.exe, "-a", "never"] + (["--search"] if c.web_search else []) + [
+            "exec", "--skip-git-repo-check", "-s", "read-only", "--json", "-o", str(out_file)]
+        if not self.minimal_flags:
+            cmd.append("--ephemeral")
+        if c.model:
+            cmd += ["-m", c.model]
+        cmd += ["-c", f"model_reasoning_effort={json.dumps(c.effort)}",
+                "-c", f"mcp_servers.kstock.command={json.dumps(sys.executable)}",
+                "-c", f"mcp_servers.kstock.args={json.dumps([MCP_SERVER])}",
+                "-c", f"mcp_servers.kstock.env={toml_env}",
+                "-c", 'mcp_servers.kstock.default_tools_approval_mode="approve"',
+                "-c", "mcp_servers.kstock.startup_timeout_sec=30",
+                "-c", "mcp_servers.kstock.tool_timeout_sec=120",
+                "-"]
+        return cmd
+
+    def run(self, prompt: str, timeout: int = None) -> AgentResult:
+        if not self.exe:
+            return AgentResult(False, error="Codex 없음", who=self.who)
+        timeout = timeout or self.cfg.timeout
+        out_file = self.home / f"codex_답_{threading.get_ident()}.txt"
+        out_file.unlink(missing_ok=True)
+        r, fail, sec = self._exec(self.command(out_file), prompt, timeout, self.model_name)
+        if fail:
+            return fail
+        out, err = (r.stdout or ""), (r.stderr or "").strip()
+        if not self.minimal_flags and re.search(r"unexpected argument '--ephemeral'", err):
+            self.minimal_flags = True
+            return self.run(prompt, timeout)
+        text, errors, failed = "", [], r.returncode != 0
+        for line in out.splitlines():
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            t = ev.get("type")
+            item = ev.get("item") or {}
+            if t == "item.completed" and item.get("type") == "agent_message":
+                text = item.get("text") or text
+            elif t == "turn.failed":
+                failed = True
+                errors.append(str((ev.get("error") or {}).get("message") or ev))
+            elif t == "error":
+                errors.append(str(ev.get("message") or ""))
+        try:
+            text = out_file.read_text(encoding="utf-8").strip() or text
+            out_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if not text.strip() and not failed:
+            failed = True
+        res = AgentResult(False, model=self.model_name, seconds=sec, tools=self._calls(), who=self.who)
+        detail = " | ".join(e for e in errors[-3:] if e) or err[-300:] or f"종료 코드 {r.returncode}"
+        return self._finish(res, text if not failed else (text or detail), failed, f"{detail} {err[-500:]}")
+
+
+class Council:
+    """봇이 상대하는 판단자. Claude 혼자, 또는 Claude + Codex 합의."""
+
+    def __init__(self, home: Path, cfg: ClaudeConfig, codex_cfg: CodexConfig = None, server=None,
+                 enabled: bool = True, codex: bool = True, claude_exe: str = None, codex_exe: str = None):
+        self.home, self.cfg = home, cfg
+        self.claude = ClaudeAgent(home, cfg, server, enabled, claude_exe)
+        self.codex = CodexAgent(home, codex_cfg or CodexConfig(), server, enabled and codex, codex_exe)
+        self.log = self.claude.log
+
+    # ---- 상태
+    @property
+    def available(self) -> bool:
+        return self.claude.available
+
+    @property
+    def cooldown_until(self) -> Optional[datetime]:
+        return self.claude.cooldown_until
+
+    @cooldown_until.setter
+    def cooldown_until(self, v) -> None:
+        self.claude.cooldown_until = v
+
+    def cooling(self, now: datetime = None) -> bool:
+        return self.claude.cooling(now)
+
+    @property
+    def status(self) -> str:
+        c = self.cfg
+        if not self.claude.enabled:
+            return "꺼짐 (--no-claude) → 신규 매수 없음, 보유 종목 손절·익절만 관리"
+        if not self.claude.available:
+            return "Claude Code 미설치 → 신규 매수 없음 (README 3번 참고)"
+        s = f"Claude 켜짐 (주기 판단 {c.cycle_model} / 장전 브리핑 {c.brief_model}, {c.interval_min}분마다)"
+        if self.codex.available:
+            s += f" + Codex 켜짐 ({self.codex.model_name}) → 둘 다 같은 매매를 말할 때만 실행"
+        elif self.codex.enabled:
+            s += " · Codex 미설치 → Claude 혼자 판단 (설치하면 자동으로 두 번째 의견 사용)"
+        else:
+            s += " · Codex 꺼짐 (--no-codex) → Claude 혼자 판단"
+        return s
+
+    # ---- 프롬프트
+    def cycle_prompt(self, market: str, phase: str, snapshot: dict, rules: str, closing: bool) -> str:
+        ex = {"KR": ("005930", 71200, 69900, 72300, 73800), "US": ("AAPL", 231.5, 226.8, 237.3, 241.0)}[market]
+        swing = (',\n  {"action": "SWING", "symbol": "보유 종목", "reason": "오늘 팔지 않고 며칠 보유할 이유 (국장 15시 판단 때만)"}'
+                 if closing and market == "KR" else "")
+        answer = ANSWER.format(ex_sym=ex[0], ex_limit=ex[1], ex_stop=ex[2], ex_tp1=ex[3], ex_tp2=ex[4], swing=swing,
+                               chase="0.5%" if market == "KR" else "0.8%")
+        return CYCLE.format(market=MARKET_NAME[market], phase=phase, now=now_kst().strftime("%Y-%m-%d %H:%M"),
+                            tools=TOOLS_HINT, web="와 웹 검색" if self.cfg.web_search else "",
+                            principles=PRINCIPLES, bot_does=BOT_DOES.format(rules=rules),
+                            snapshot=json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"), default=str),
+                            timeout=self.cfg.cycle_timeout, answer=answer)
+
+    def brief_prompt(self, market: str, snapshot: dict, open_at: str) -> str:
+        focus = "외국인·기관 수급, 환율, 전날 미국장" if market == "KR" else "프리마켓 급등주와 이유, 오늘 경제지표·실적 일정"
+        web = ", 웹 검색으로 뉴스·일정 확인" if self.cfg.web_search else ""
+        return BRIEF.format(market=MARKET_NAME[market], now=now_kst().strftime("%Y-%m-%d %H:%M"), open_at=open_at,
+                            interval=self.cfg.interval_min, tools=TOOLS_HINT, principles=PRINCIPLES,
+                            snapshot=json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"), default=str),
+                            focus=focus, web=web)
+
+    # ---- 호출
+    def brief(self, market: str, snapshot: dict, open_at: str) -> AgentResult:
+        """장전 브리핑은 Claude(Opus) 혼자. 매매가 아니라 계획이라서 합의 필요 없음."""
+        c = self.cfg
+        prompt = self.brief_prompt(market, snapshot, open_at)
+        res = self.claude.run(prompt, c.brief_model, c.brief_effort, c.brief_timeout, web=c.web_search)
+        if not res.ok and c.fallback_model and c.fallback_model != c.brief_model:
+            self.claude.write_log(market, "브리핑", res)
+            res = self.claude.run(prompt, c.fallback_model, c.cycle_effort, c.brief_timeout, web=c.web_search)
+        self.claude.write_log(market, "브리핑", res)
+        return res
+
+    def cycle(self, market: str, phase: str, snapshot: dict, rules: str, closing: bool = False) -> AgentResult:
+        c = self.cfg
+        prompt = self.cycle_prompt(market, phase, snapshot, rules, closing)
+        use_codex = self.codex.available and not self.codex.cooling()
+        box = {}
+        th = None
+        if use_codex:
+            th = threading.Thread(target=lambda: box.setdefault("x", self.codex.run(prompt, self.codex.cfg.timeout)),
+                                  daemon=True)
+            th.start()
+        cr = self.claude.run(prompt, c.cycle_model, c.cycle_effort, c.cycle_timeout, web=c.web_search)
+        self.claude.write_log(market, "판단", cr)
+        if th:
+            th.join(self.codex.cfg.timeout + 30)
+        xr: Optional[AgentResult] = box.get("x")
+        if xr is not None:
+            self.codex.write_log(market, "판단", xr)
+        res = self.combine(cr, xr, use_codex)
+        self.note_lines(res.notes)
+        return res
+
+    def combine(self, cr: AgentResult, xr: Optional[AgentResult], used_codex: bool) -> AgentResult:
+        if not cr.ok:
+            return cr
+        ca = cr.data.get("actions") or []
+        if not self.codex.available:                                   # Codex 없음 → Claude 혼자
+            return cr
+        res = AgentResult(True, text=cr.text, model=f"{cr.model}+{xr.model if xr else self.codex.model_name}",
+                          seconds=max(cr.seconds, xr.seconds if xr else 0.0),
+                          tools=cr.tools + (xr.tools if xr else []), who="council")
+        watch = list(cr.data.get("watch") or [])
+        if xr is None or not xr.ok:
+            if not used_codex:
+                why = f"사용 한도로 {self.codex.cooldown_until:%H:%M}까지 쉼" if self.codex.cooling() else "호출 안 함"
+            else:
+                why = (xr.error if xr else "응답 없음")[:120]
+            actions = risk_reducing_only(ca)
+            res.notes = [f"Codex 응답 없음 ({why}) → 이번 주기 새 매매 안 함"
+                         + (", 손절가 상향만 Claude 판단대로" if actions else "")]
+            summary = f"Claude: {cr.data.get('summary', '')}\nCodex: (응답 없음)"
+        else:
+            actions, res.notes = merge(ca, xr.data.get("actions") or [])
+            watch += list(xr.data.get("watch") or [])
+            summary = f"Claude: {cr.data.get('summary', '')}\nCodex: {xr.data.get('summary', '')}"
+            if not (ca or xr.data.get("actions")):
+                res.notes.append("둘 다 이번엔 매매 없음")
+        res.data = {"summary": summary, "actions": actions, "watch": watch[:10]}
+        return res
+
+    def note_lines(self, lines: List[str]) -> None:
+        if not lines:
+            return
+        with self.log.open("a", encoding="utf-8") as f:
+            for line in lines:
+                f.write(f"      [합의] {line}\n")
+
+    def note_result(self, line: str) -> None:
+        with self.log.open("a", encoding="utf-8") as f:
+            f.write(f"      [실행] {line}\n")
