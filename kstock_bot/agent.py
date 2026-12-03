@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import List, Optional
 
 from .config import ClaudeConfig, CodexConfig, ExtConfig
-from .consensus import merge, risk_reducing_only
+from .consensus import apply_review, merge, risk_reducing_only, split_for_review
 from .net import KST, now_kst
 
 MARKET_NAME = {"KR": "국장(한국)", "US": "미장(미국)"}
@@ -38,14 +38,17 @@ PRINCIPLES = """## 내 매매 원칙 (꼭 지켜)
 1. 하루 최소 1%는 먹는다는 마인드 — 하지만 억지 매매 금지. 좋은 자리가 없으면 아무것도 안 사는 게 정답이다.
    오늘 목표(+1%)를 이미 달성했으면 훨씬 까다롭게 고르고, 번 돈을 지키는 쪽을 우선한다.
 2. 손실은 최소화 — 손절가는 차트 근거(직전 저점, VWAP·돌파 가격 바로 아래) 바로 밑에 둔다. 애매하면 들어가지 않는다.
-3. 너무 위험한 종목(급등 중인 테마주, 소형주, 호가 얇은 종목, 뉴스 불확실)은 risk 를 "high"/"very_high" 로 → 봇이 소액만 산다."""
+3. 너무 위험한 종목(급등 중인 테마주, 소형주, 호가 얇은 종목, 뉴스 불확실)은 risk 를 "high"/"very_high" 로 → 봇이 소액만 산다.
+4. 나는 단타다. 오늘 안에 1차 익절가(+1.5~3%)까지 갈 힘(거래대금·변동성·재료·수급 쏠림)이 있는 종목만 고른다.
+   삼성전자·SK하이닉스·애플처럼 하루에 1%도 잘 안 움직이는 대형주는 오래 물리니 피한다 (그날 특별한 재료로 크게 움직일 때만 예외).
+   익절하면 그 종목에 미련 갖지 말고 지금 조건에 맞는 다음 종목을 새로 찾는다."""
 
 BOT_DOES = """## 봇이 자동으로 하는 것 (너는 신경 안 써도 됨)
 - 수량 계산: 그 시장 잔고(국장=원화, 미장=달러)의 % 로 계산. 1회 손실은 잔고의 1% (위험 등급이 높으면 1/2, 1/4)
 - 매수 체결 즉시 손절가·1차 익절가(절반)·2차 익절가(나머지) 매도 주문을 토스 서버에 걸어둠
 - 1차 익절 체결되면 남은 물량 손절가를 본전으로 자동 상향
 - 국장 15:15 / 미장 마감 10분 전 당일 포지션 정리. 하루 손실 -2% 면 그날 신규 진입 중단
-- 다른 AI 도 같은 질문을 받는다. 둘이 같은 매매를 말할 때만 실행되니, 확신이 있을 때만 제안해라
+- 네가 종목을 발굴하면 다른 AI(Codex)가 그 매수안을 검증해서 승인할 때만 산다. 근거를 구체적으로 적어라
 - 규칙 위반 주문은 고쳐서 실행하거나 거절: {rules}"""
 
 ANSWER = """## 답 형식 — JSON 객체 하나만 출력 (앞뒤 설명 금지)
@@ -116,9 +119,41 @@ DEEP = """## 지금은 정규장 밖 ({session}) — 깐깐하게 분석해라
 가장 좋은 1종목만 고르고, 확신이 없으면 actions 는 비워라. 검토한 종목과 탈락 이유는 pass 에 적어라.
 도구는 15번까지 써도 된다.
 """
-DEEP_EXTRA = {"pre": "(미장 프리마켓) 정규장 시작 때 갭 메우며 급락할 위험이 큰지, 프리마켓 고점이 저항이 될지",
+DEEP_EXTRA = {"day": "(미장 데이마켓) 토스 자체 시장이라 거래가 아주 적다. 오늘 밤 프리장·정규장에서 오를 이유"
+                     "(실적·뉴스·전날 강세 지속·섹터 재료)가 분명한 종목만. 데이마켓 가격이 전날 종가보다 이미 많이 올랐으면 추격 금지. "
+                     "전날 정규장 거래대금이 충분해야 밤에 팔 수 있다",
+              "pre": "(미장 프리마켓) 정규장 시작 때 갭 메우며 급락할 위험이 큰지, 프리마켓 고점이 저항이 될지",
               "after": "(국장 애프터마켓) 19:45 에 봇이 강제로 정리하니 그 전에 1차 익절가가 나올 만한지, "
                        "장 마감 후 공시·뉴스로 움직이는 종목인지"}
+
+REVIEW = """너는 내 주식 단타 매매의 리스크 심사역이다. 지금은 {market} {phase} (한국시간 {now}).
+다른 AI(Claude)가 아래 매수안을 냈다. 로컬 봇의 {tools}{web}로 직접 확인하고 각 안을 승인할지 정해라.
+파일을 읽거나 명령을 실행하지 말고 이 도구만 써라. 도구는 8번 이내 ({timeout}초 안에 끝내야 함).
+
+{principles}
+
+## Claude 의 시장 판단
+{summary}
+
+## 심사할 매수안
+{proposals}
+
+## 지금 상황 (봇이 미리 모은 정보)
+{snapshot}
+
+## 심사 기준 — 하나라도 걸리면 거절
+- 오늘 안에 1차 익절가까지 갈 힘이 있나 (거래대금·변동성·재료). 하루 1%도 안 움직이는 대형주면 거절
+- 근거가 사실인가 (수급·뉴스·차트를 직접 확인). 유상증자·악재·투자경고면 거절
+- 지금 가격이 꼭대기 추격이 아닌가, 손절가가 차트 근거 바로 아래인가, 손익비가 맞나
+- 숫자가 아쉬우면 승인하되 stop/tp1/tp2/limit 를 고쳐서 내라 (봇은 손절 높은 쪽, 지정가·익절 낮은 쪽으로 합침)
+{rules}
+
+## 답 형식 — JSON 객체 하나만
+{{"summary": "심사 의견 한두 줄",
+ "reviews": [{{"symbol": "종목", "action": "BUY", "approve": true, "reason": "승인/거절 이유 (무엇을 확인했는지)",
+              "stop": 0, "tp1": 0, "tp2": 0, "limit": 0, "risk": "normal"}}]}}
+고치지 않는 숫자는 빼라.
+"""
 
 DENY = ["Bash", "Edit", "Write", "Read", "Glob", "Grep", "NotebookEdit", "WebFetch", "Task", "Agent", "TodoWrite"]
 
@@ -401,7 +436,7 @@ class Council:
     def label(self) -> str:
         """지금 누가 판단하는지 (로그 한 줄용)."""
         if self.codex.available and not self.codex.cooling():
-            return "Claude + Codex"
+            return "Claude(발굴) + Codex(승인)"
         return "Claude" + (" (Codex 한도로 쉬는 중)" if self.codex.available else "")
 
     @property
@@ -413,7 +448,7 @@ class Council:
             return "Claude Code 미설치 → 신규 매수 없음 (README 3번 참고)"
         s = f"Claude 켜짐 (주기 판단 {c.cycle_model} / 장전 브리핑 {c.brief_model}, {c.interval_min}분마다)"
         if self.codex.available:
-            s += f" + Codex 켜짐 ({self.codex.model_name}) → 둘 다 같은 매매를 말할 때만 실행"
+            s += f" + Codex 켜짐 ({self.codex.model_name}) → Claude 가 고른 매수를 Codex 가 승인해야 실행"
         elif self.codex.enabled:
             s += " · Codex 미설치 → Claude 혼자 판단 (설치하면 자동으로 두 번째 의견 사용)"
         else:
@@ -428,7 +463,7 @@ class Council:
         answer = ANSWER.format(ex_sym=ex[0], ex_limit=ex[1], ex_stop=ex[2], ex_tp1=ex[3], ex_tp2=ex[4], swing=swing,
                                chase="0.5%" if market == "KR" else "0.8%")
         if deep:
-            answer = DEEP.format(session={"pre": "미장 프리마켓", "after": "국장 애프터마켓"}.get(deep, deep),
+            answer = DEEP.format(session={"day": "미장 데이마켓", "pre": "미장 프리마켓", "after": "국장 애프터마켓"}.get(deep, deep),
                                  extra=DEEP_EXTRA.get(deep, "")) + "\n" + answer
         return CYCLE.format(market=MARKET_NAME[market], phase=phase, now=now_kst().strftime("%Y-%m-%d %H:%M"),
                             tools=TOOLS_HINT, web="와 웹 검색" if self.cfg.web_search else "",
@@ -466,51 +501,58 @@ class Council:
         prompt = self.cycle_prompt(market, phase, snapshot, rules, closing, deep)
         model, effort, timeout = (e.model, e.effort, e.timeout) if deep else (c.cycle_model, c.cycle_effort, c.cycle_timeout)
         x_timeout = e.timeout if deep else self.codex.cfg.timeout
-        use_codex = self.codex.available and not self.codex.cooling()
-        box = {}
-        th = None
-        if use_codex:
-            th = threading.Thread(target=lambda: box.setdefault("x", self.codex.run(
-                prompt, x_timeout, e.codex_effort if deep else None)), daemon=True)
-            th.start()
         cr = self.claude.run(prompt, model, effort, timeout, web=c.web_search)
         if deep and not cr.ok and not cr.limit_hit and c.cycle_model != model:
             self.claude.save_raw(market, "판단", cr)            # Opus 실패 → Sonnet 으로 한 번 더
             cr = self.claude.run(prompt, c.cycle_model, "high", timeout, web=c.web_search)
         self.claude.save_raw(market, "판단", cr)
-        if th:
-            th.join(x_timeout + 30)
-        xr: Optional[AgentResult] = box.get("x")
-        if xr is not None:
-            self.codex.save_raw(market, "판단", xr)
-        res = self.combine(cr, xr, use_codex)
+        res = self.review(market, phase, snapshot, rules, cr, x_timeout, e.codex_effort if deep else None)
+        return res
+
+    def review_prompt(self, market: str, phase: str, snapshot: dict, rules: str, summary: str,
+                      proposals: List[dict], timeout: int) -> str:
+        return REVIEW.format(market=MARKET_NAME[market], phase=phase, now=now_kst().strftime("%Y-%m-%d %H:%M"),
+                             tools=TOOLS_HINT, web="와 웹 검색" if self.codex.cfg.web_search else "", timeout=timeout,
+                             principles=PRINCIPLES, summary=summary or "-",
+                             proposals=json.dumps(proposals, ensure_ascii=False, indent=1),
+                             snapshot=json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"), default=str),
+                             rules=f"- 봇 규칙: {rules}")
+
+    def review(self, market: str, phase: str, snapshot: dict, rules: str, cr: AgentResult,
+               timeout: int = None, effort: str = None) -> AgentResult:
+        """Claude 가 발굴 → 매수·스윙 안이 있으면 Codex 가 심사. 매도·손절가 상향은 Claude 판단대로 바로."""
+        cr.parts = [cr]
+        if not cr.ok or not self.codex.available:
+            return cr
+        need, direct = split_for_review(cr.data.get("actions") or [])
+        if not need:
+            return cr
+        res = AgentResult(True, text=cr.text, model=cr.model, seconds=cr.seconds, tools=list(cr.tools), who="council")
+        if self.codex.cooling():
+            approved, notes = [], [f"Codex 사용 한도로 {self.codex.cooldown_until:%H:%M}까지 쉼 → 매수안 "
+                                   f"{', '.join(str(a.get('symbol')) for a in need)} 보류"]
+            xr = None
+        else:
+            timeout = timeout or self.codex.cfg.timeout
+            xr = self.codex.run(self.review_prompt(market, phase, snapshot, rules, str(cr.data.get("summary", "")),
+                                                   need, timeout), timeout, effort)
+            self.codex.save_raw(market, "심사", xr)
+            if xr.ok:
+                approved, notes = apply_review(need, xr.data.get("reviews"))
+            else:
+                approved, notes = [], [f"Codex 심사 응답 없음 ({xr.error[:100]}) → 매수안 보류"]
+            res.model = f"{cr.model}+{xr.model}"
+            res.seconds = cr.seconds + xr.seconds
+            res.tools += xr.tools
+        res.notes = notes
+        res.data = dict(cr.data, actions=direct + approved)
         res.parts = [cr] + ([xr] if xr is not None else [])
         return res
 
     def combine(self, cr: AgentResult, xr: Optional[AgentResult], used_codex: bool) -> AgentResult:
-        if not cr.ok:
+        """(예전 방식) 둘이 따로 판단해서 같은 매매만. 지금은 review() 를 쓴다."""
+        if not cr.ok or not self.codex.available:
             return cr
-        ca = cr.data.get("actions") or []
-        if not self.codex.available:                                   # Codex 없음 → Claude 혼자
-            return cr
-        res = AgentResult(True, text=cr.text, model=f"{cr.model}+{xr.model if xr else self.codex.model_name}",
-                          seconds=max(cr.seconds, xr.seconds if xr else 0.0),
-                          tools=cr.tools + (xr.tools if xr else []), who="council")
-        watch = list(cr.data.get("watch") or [])
-        if xr is None or not xr.ok:
-            if not used_codex:
-                why = f"사용 한도로 {self.codex.cooldown_until:%H:%M}까지 쉼" if self.codex.cooling() else "호출 안 함"
-            else:
-                why = (xr.error if xr else "응답 없음")[:120]
-            actions = risk_reducing_only(ca)
-            res.notes = [f"Codex 응답 없음 ({why}) → 이번 주기 새 매매 안 함"
-                         + (", 손절가 상향만 Claude 판단대로" if actions else "")]
-            summary = f"Claude: {cr.data.get('summary', '')}\nCodex: (응답 없음)"
-        else:
-            actions, res.notes = merge(ca, xr.data.get("actions") or [])
-            watch += list(xr.data.get("watch") or [])
-            summary = f"Claude: {cr.data.get('summary', '')}\nCodex: {xr.data.get('summary', '')}"
-            if not (ca or xr.data.get("actions")):
-                res.notes.append("둘 다 이번엔 매매 없음")
-        res.data = {"summary": summary, "actions": actions, "watch": watch[:10]}
+        actions, notes = merge(cr.data.get("actions") or [], (xr.data.get("actions") or []) if xr and xr.ok else [])
+        res = AgentResult(True, data=dict(cr.data, actions=actions), notes=notes, who="council")
         return res

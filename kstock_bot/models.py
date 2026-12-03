@@ -78,7 +78,7 @@ class Position:
     reason: str = ""
     last_check: str = ""           # 모의 체결: 마지막으로 분봉을 확인한 시각
     seen: list = field(default_factory=list)     # 이미 장부에 반영한 체결 주문 ID
-    session: str = ""              # "" 정규장 / "pre" 미장 프리마켓 / "after" 국장 애프터마켓 에서 산 종목
+    session: str = ""              # "" 정규장 / "day" 미장 데이마켓 / "pre" 미장 프리마켓 / "after" 국장 애프터마켓 에서 산 종목
 
     @property
     def currency(self) -> str:

@@ -115,6 +115,7 @@ class CodexConfig:
 class ExtConfig:
     """정규장 밖 매매: 미장 프리마켓(한국 저녁) · 국장 애프터마켓(넥스트레이드 15:30~20:00).
     거래가 적고 호가가 넓어서 위험 → 동시에 1종목, '아주 위험' 크기(1회 손실 1/4), 지정가만, 분석은 Opus 로 깊게."""
+    us_daymarket: bool = True             # 미장 데이마켓 (토스, 한국 낮): 프리장·정규장에 오를 종목 미리 사기
     us_premarket: bool = True
     kr_aftermarket: bool = True
     interval_min: int = 20                # 판단 주기 (정규장보다 길게: 깊게 분석)
@@ -123,7 +124,10 @@ class ExtConfig:
     codex_effort: str = "high"
     timeout: int = 480
     max_positions: int = 1                # 확장 세션에서는 한 번에 한 종목만
-    max_entries: int = 2                  # 한 세션에 최대 2번 진입 (첫 종목 정리 후 한 번 더)
+    max_entries: int = 3                  # 한 세션에 최대 3번 진입 (익절하면 다음 종목)
+    day_first_min: int = 30               # 데이마켓 시작 후 30분은 진입 안 함
+    day_stop_before_end_min: int = 15     # 데이마켓 끝나기 15분 전부터 진입 안 함
+    day_max_spread_pct: float = 0.015     # 데이마켓 호가 차이 1.5% 넘으면 거절 (거래대금은 전날 정규장 기준 $5M)
     us_first_min: int = 60                # 프리마켓 시작 후 60분은 진입 안 함 (거래가 너무 적음)
     us_stop_before_open_min: int = 15     # 정규장 시작 15분 전부터 프리마켓 진입 안 함
     us_min_dollar_volume: float = 1_000_000   # 프리마켓 거래대금 $1M 미만 거절

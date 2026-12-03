@@ -115,3 +115,41 @@ def risk_reducing_only(actions: List[dict]) -> List[dict]:
             out.append({"action": "ADJUST", "symbol": _sym(a.get("symbol")), "stop": a["stop"],
                         "reason": "(Claude 단독, 손절가 상향만) " + str(a.get("reason", ""))[:150]})
     return out
+
+
+# ------------------------------------------------------------------ Claude 발굴 → Codex 승인
+NEEDS_REVIEW = ("BUY", "SWING")          # 위험을 늘리는 것만 Codex 승인. 매도·손절가 상향은 Claude 판단대로 바로
+
+
+def split_for_review(actions) -> Tuple[List[dict], List[dict]]:
+    """(Codex 승인이 필요한 것, Claude 판단대로 바로 하는 것)"""
+    need, direct = [], []
+    for a in actions or []:
+        if isinstance(a, dict) and a.get("symbol"):
+            (need if str(a.get("action", "")).upper() in NEEDS_REVIEW else direct).append(a)
+    return need, direct
+
+
+def apply_review(proposals: List[dict], reviews) -> Tuple[List[dict], List[str]]:
+    """Codex 심사 결과 반영. 승인된 매수는 Codex 가 고친 숫자와 보수적으로 합침 (손절 높은 쪽, 지정가·익절 낮은 쪽)."""
+    by = {}
+    for r in reviews or []:
+        if isinstance(r, dict) and r.get("symbol"):
+            by[(_sym(r["symbol"]), str(r.get("action") or "BUY").upper())] = r
+    out, notes = [], []
+    for a in proposals:
+        sym, act = _sym(a.get("symbol")), str(a.get("action", "")).upper()
+        r = by.get((sym, act)) or by.get((sym, "BUY" if act == "BUY" else act))
+        why = str((r or {}).get("reason", ""))[:150]
+        ok = bool(r) and str(r.get("approve")).lower() in ("true", "1", "yes", "승인")
+        if not ok:
+            notes.append(f"{act} {sym}: Codex {'거절' if r else '심사 답 없음'} → 보류" + (f" ({why})" if why else ""))
+            continue
+        if act == "BUY":
+            m = merge_buy(a, dict(a, **{k: r[k] for k in ("limit", "stop", "tp1", "tp2", "risk") if r.get(k)}))
+            m["reason"] = f"Claude: {str(a.get('reason', ''))[:150]} / Codex 승인: {why}"
+            out.append(m)
+        else:
+            out.append(dict(a, reason=f"{a.get('reason', '')} / Codex 승인: {why}"))
+        notes.append(f"{act} {sym}: Codex 승인 ✅" + (f" ({why})" if why else ""))
+    return out, notes
