@@ -83,7 +83,7 @@ def test_us_filters_and_tiers():
     small = us_plan({"stop": 9.6, "risk": "normal"}, Quote(10, 9.0, spread_pct=0.001, market_cap=1e8, dollar_volume=9e7))
     assert small.ok and small.tier == "very_high"
     # 아주 위험 = 1회 손실 1/4, 비중 15%
-    assert small.risk_amount <= 700 * 0.01 * 0.25 + 1e-9 and small.notional <= 700 * 0.15
+    assert small.risk_amount <= 700 * 0.01 + 1e-9 and small.notional >= 150   # 아주 위험이라도 최소 $150 (손실은 보통 1회 한도 안)
     s = SleeveState("US", start_budget=700, positions={"XYZ": Position("XYZ", "x", 5, 3, 4.8, 5.2, 5.4, "", market="US",
                                                                           risk="very_high")})
     again = us_plan({"stop": 9.6}, Quote(10, 9.0, spread_pct=0.001, market_cap=1e8, dollar_volume=9e7), sleeve=s)

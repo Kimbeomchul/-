@@ -468,7 +468,7 @@ def test_volatile_stock_gets_wider_stop_but_same_money_at_risk(tmp_path):
         p = bot.plan_buy(req)
         assert p.ok and p.stop == 9_450 and p.tier == "high", (p.reason, p.notes)   # 5.5% 손절 그대로 (상한 넓어짐)
         assert p.tp1 >= 10_550 and any("손익비" in n for n in p.notes)              # 1차 익절 ≥ 손절폭
-        assert p.risk_amount <= 2_000_000 * 0.01 * 0.5 + 1                          # 잃는 돈은 '위험' 등급 한도
+        assert p.risk_amount <= 2_000_000 * 0.01 + 1        # 최소 금액(12%)을 맞춰도 잃는 돈은 '보통' 1회 한도 안
         bot.quote_facts = lambda sym: Quote(**base, atr5_pct=0.004)                 # 조용한 종목은 기본 상한 3.5%
         p2 = bot.plan_buy(req)
         assert p2.ok and p2.stop > 9_600
@@ -478,7 +478,7 @@ def test_scalp_preset_many_small_positions_capped_total_risk(tmp_path):
     from kstock_bot.config import apply_scalp
     from kstock_bot.risk import Quote
     cfg = apply_scalp(Config())
-    assert cfg.strategy == "scalp" and cfg.kr.max_positions == 8 and cfg.kr.max_open_risk == 0.03
+    assert cfg.strategy == "scalp" and cfg.kr.max_positions == 6 and cfg.kr.max_open_risk == 0.04
     assert cfg.kr.tp1_fraction == 0.5 and cfg.kr.min_reward_r == 2.0 and cfg.scan.every_sec == 30
     clock = VirtualClock(at(10, 0))
     with clock:
@@ -487,5 +487,21 @@ def test_scalp_preset_many_small_positions_capped_total_risk(tmp_path):
         bot.quote_facts = lambda sym: Quote(price=10_000.0, prev_close=9_900.0, atr_pct=0.05, dollar_volume=1e11,
                                             spread_pct=0.001, market_cap=5e12)
         p = bot.plan_buy({"symbol": "900005", "limit": 10_000, "stop": 9_800, "tp1": 10_200, "tp2": 10_400})
-        assert p.ok and p.risk_amount <= 2_000_000 * 0.006 + 1 and p.tp2 >= 10_400 and p.tp1_qty == p.qty // 2
+        assert p.ok and p.risk_amount <= 2_000_000 * 0.01 + 1 and p.tp2 >= 10_400 and p.tp1_qty == p.qty // 2
+        assert p.notional >= 2_000_000 * 0.12                      # 너무 작게 안 삼
         assert "[초단타 모드]" in bot.rules_text("KR")
+
+
+
+def test_too_small_position_is_skipped_when_min_size_needs_too_much_risk(tmp_path):
+    from kstock_bot.risk import Quote
+    clock = VirtualClock(at(10, 0))
+    with clock:
+        bot = make_demo_bot(tmp_path / "h", clock, DAY)
+        bot.tick(at(9, 59))
+        bot.cfg.kr.min_notional_pct = 0.30                         # 최소 60만원 → 손절 6% 면 3.6만원 손실 > 1회 한도 2만원
+        bot.quote_facts = lambda sym: Quote(price=10_000.0, prev_close=9_400.0, atr_pct=0.08, dollar_volume=1e11,
+                                            spread_pct=0.001, market_cap=5e11, atr5_pct=0.03)
+        p = bot.plan_buy({"symbol": "900005", "limit": 10_000, "stop": 9_400, "tp1": 11_000, "tp2": 12_000,
+                          "risk": "very_high"})
+        assert not p.ok and "최소" in p.reason and "수수료" in p.reason

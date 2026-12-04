@@ -29,6 +29,9 @@ class SleeveConfig:
     stop_limit_slip: float = 0.01         # 서버 손절 주문: 감시가 닿으면 감시가 -1% 지정가로 매도 (사실상 즉시 체결)
     breakeven_buffer: float = 0.003       # 1차 익절 후 손절가 = 평단 +0.3% (수수료·세금 포함 본전)
     entry_wait_sec: int = 30              # 지정가 매수 대기 시간 (안 되면 취소)
+    min_notional_pct: float = 0.12        # 한 번 살 때 최소 금액 = 운용 자금의 12% (너무 작으면 수수료 빼면 남는 게 없음)
+    min_notional: float = 200_000         # ...그리고 최소 20만원 (미장 $150)
+    min_size_risk_over: float = 1.5       # 최소 금액을 맞추느라 손실 한도를 넘는 건 1.5배까지만 (넘으면 매수 안 함)
     vol_max_stop_pct: float = 0.06        # 변동성 큰 종목(5분봉 진폭 큼)은 손절폭 상한을 여기까지 넓힘 — 대신 수량이 줄어 잃는 돈은 같음
     vol_stop_mult: float = 3.0            # 손절폭 상한 = max(기본 상한, 5분봉 평균 진폭 × 3), 단 vol_max_stop_pct 까지
     min_tp1_r: float = 1.0                # 1차 익절은 최소 손절폭의 1배 위 (4% 걸고 1.5% 먹는 구조 금지)
@@ -57,7 +60,7 @@ def us_sleeve() -> SleeveConfig:
         min_stop_pct=0.02, max_stop_pct=0.07,
         min_tp1_pct=0.02, default_tp1_pct=0.025,
         max_chase_pct=0.012, stop_limit_slip=0.02, breakeven_buffer=0.004,
-        vol_max_stop_pct=0.10, big_cap=300e9, min_amount=20e6, small_cap=2e9,
+        vol_max_stop_pct=0.10, big_cap=300e9, min_amount=20e6, small_cap=2e9, min_notional=150,
     )
 
 
@@ -229,15 +232,15 @@ def apply_scalp(cfg: "Config") -> "Config":
     """초단타 모드: 변동성 큰 종목 여러 개를 소액씩, 짧게 (5~30분). 실행할 때 기본으로 켜짐 (--runner 로 끔).
 
     '제한 없이'가 아니라 '종목 수는 넉넉히, 대신 동시에 다 틀려도 잃는 돈은 묶어둠':
-      - 동시 보유 8종목, 종목당 손실은 잔고의 0.6% (보통) — 여러 개를 작게
-      - 보유 종목 전체가 한꺼번에 손절돼도 3% 이내, 하루 -2% 면 신규 중단 (변동성 큰 종목은 같이 빠지는 날이 있음)
+      - 동시 보유 6종목, 종목당 손실은 잔고의 1% (보통), 한 번에 최소 잔고의 12%·20만원어치 (너무 작으면 수수료에 먹힘)
+      - 보유 종목 전체가 한꺼번에 손절돼도 4% 이내, 하루 -2% 면 신규 중단 (변동성 큰 종목은 같이 빠지는 날이 있음)
       - 1R 에서 절반 익절, 2차 익절 2R, 1차 익절 뒤 손절가를 최근 3개 1분봉 저점 따라 바짝
       - 분봉 스캐너 30초마다, 신호 기준 완화, 조건부 계획 최대 8개
     """
     for s in (cfg.kr, cfg.us):
-        s.max_positions, s.max_open_risk, s.risk_per_trade = 8, 0.03, 0.006
+        s.max_positions, s.max_open_risk, s.risk_per_trade = 6, 0.04, 0.01
         s.tp1_fraction, s.min_reward_r, s.min_tp1_r = 0.5, 2.0, 1.0
-        s.tiers = {"a_grade": (1.5, 0.30), "normal": (1.0, 0.25), "high": (0.6, 0.15), "very_high": (0.35, 0.10)}
+        s.tiers = {"a_grade": (1.5, 0.35), "normal": (1.0, 0.30), "high": (0.6, 0.20), "very_high": (0.4, 0.15)}
     g = cfg.guard
     g.trail_bars, g.trail_min_step, g.trail_gap = 3, 0.002, 0.003
     g.max_entries_per_day, g.loss_streak, g.cooldown_min = 30, 3, 30
