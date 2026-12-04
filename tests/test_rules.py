@@ -40,9 +40,9 @@ def test_plan_buy_sizes_by_one_percent_risk_and_weight_cap():
     p = kr_plan({"limit": 10_000, "stop": 9_800, "tp1": 10_200, "tp2": 10_400})
     assert p.ok, p.reason
     # 위험 1% = 20,000원 / 주당 200원 = 100주, 비중 40% = 80주 → 80주
-    assert p.qty == 80 and p.tp1_qty == 40 and p.stop == 9_800
-    assert p.tp1 >= 10_120                                     # 1차 익절 최소 +1.2%
-    assert p.tp2 >= 10_000 + 1.5 * 200
+    assert p.qty == 80 and p.tp1_qty == 27 and p.stop == 9_800  # 1차 익절 때 1/3 만
+    assert p.tp1 >= 10_200                                     # 1차 익절 최소 1R (손절폭 200원)
+    assert p.tp2 >= 10_000 + 3 * 200                           # 2차 익절 3R
 
 
 def test_plan_buy_clamps_stop_and_rejects_chasing():

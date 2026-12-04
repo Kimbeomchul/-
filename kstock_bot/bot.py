@@ -28,7 +28,7 @@ from .net import now_kst
 from .notify import Notifier
 from .px import ceil_px, currency_of, floor_px, fmt, market_of, money
 from .scanner import scan_bars
-from .risk import (TIER_NAMES, BotState, BuyPlan, Quote, SleeveState, _num, max_tier, parse_stamp, plan_adjust, plan_buy,
+from .risk import (TIER_NAMES, BotState, BuyPlan, Quote, SleeveState, _num, max_tier, norm_tier, parse_stamp, plan_adjust, plan_buy,
                    stamp)
 from .sessions import Session, SessionClock, local_today
 from .strategy import swing_decision
@@ -393,9 +393,14 @@ class Bot:
                 uf = dataclasses.replace(uf, min_dollar_volume=e.us_min_dollar_volume,
                                          max_spread_pct=e.us_max_spread_pct)
         level, rtxt = self.regime(mk, now)
+        extra = []
+        if norm_tier(req.get("risk")) == "a_grade":       # A급(1회 손실 1.5%)은 조건이 다 맞을 때만
+            ok_a, why_a = self._a_grade_ok(mk, sym, req, level, now)
+            if not ok_a:
+                req = dict(req, risk="normal")
+                extra.append(f"A급 조건 미달 → 보통 ({why_a})")
         if level == "weak":                    # 장 분위기 약함 → 한 단계 위험하게 보고 수량 절반
             req = dict(req, risk=max_tier(req.get("risk"), "high"))
-        extra = []
         if q.market_cap and q.market_cap < scfg.small_cap and (q.change or 0) >= 0.05:
             req = dict(req, risk=max_tier(req.get("risk"), "high"))      # 중소형 급등주 → 최소 '위험'(소액)
             extra.append("중소형 급등주 → 최소 '위험' 등급 (소액)")
@@ -418,6 +423,22 @@ class Bot:
             plan.notes = [n for n in plan.notes if not n.startswith("위험 등급")] + \
                 [f"{EXT_NAME[ext[0]]} 매수 → '아주 위험' 크기로 소액, 동시에 1종목"]
         return plan
+
+    def _a_grade_ok(self, mk: str, sym: str, req: dict, level: str, now: datetime) -> tuple:
+        """A급 = 분봉 신호/조건부 계획 돌파 + Codex 승인 + 장 분위기 정상 + 정규장 + (국장) 외인·기관 매수."""
+        if req.get("_source") not in ("분봉신호", "조건부계획"):
+            return False, "분봉 신호나 조건부 계획 돌파가 아님"
+        if "Codex 승인" not in str(req.get("reason", "")):
+            return False, "Codex 승인 없음"
+        if level != "ok":
+            return False, "장 분위기가 정상이 아님"
+        if not self.clock.open_now(mk, now):
+            return False, "정규장이 아님"
+        if mk == "KR":
+            d = (self.__dict__.get("_kr_cache", {}).get(sym) or (None, {}))[1] or self._kr_detail(sym)
+            if not ((d.get("외인_최근일_억") or 0) > 0 or (d.get("기관_최근일_억") or 0) > 0):
+                return False, "외인·기관 순매수 아님"
+        return True, ""
 
     def _entry_check(self, mk: str, q: Quote, plan: BuyPlan) -> str:
         """진입 확인: VWAP 아래(약세)거나 1차 익절가 바로 앞에 저항(당일·전일 고점)이 있으면 거절 이유."""
@@ -769,7 +790,8 @@ class Bot:
                                      f"이미 {fmt(market, price)} 로 너무 올라감 → 추격 안 함 (눌리면 계획 유지)", push=False)
                 continue
             limit = min(p["limit"], ceil_px(market, price * 1.003))
-            req = {"symbol": sym, "limit": limit, "stop": p["stop"], "tp1": p["tp1"], "tp2": p["tp2"], "risk": p["risk"]}
+            req = {"symbol": sym, "limit": limit, "stop": p["stop"], "tp1": p["tp1"], "tp2": p["tp2"], "risk": p["risk"],
+                   "_source": "조건부계획", "reason": p["reason"]}
             plan = self.plan_buy(req, now)
             tag = f"{p['name']}({sym})"
             if not plan.ok:
@@ -839,7 +861,7 @@ class Bot:
             if ext:
                 phase += f" ({EXT_NAME[ext]})"
         else:
-            phase = "장 마감 전 정리 판단 (15:00, 보유 종목을 오늘 팔지 스윙할지)" if closing else \
+            phase = "장 마감 전 판단 (보유 종목을 오늘 팔지, 좋은 종목이면 다음 날로 넘길지)" if closing else \
                 f"{EXT_NAME[ext]} 판단 (정규장 밖)" if ext else "장중 판단"
         ok, why = self.entry_window(market)
         if not closing and not ok:
@@ -928,11 +950,11 @@ class Bot:
                 why = str(a.get("reason", ""))[:200]
                 try:
                     if act == "BUY":
-                        plan = self.plan_buy(a)
+                        src = "분봉신호" if quick else "마감판단" if closing else \
+                            (EXT_NAME[self.ext_now(market)[0]] if self.ext_now(market) and not self.clock.open_now(market)
+                             else "정기판단")
+                        plan = self.plan_buy(dict(a, _source=src))
                         if plan.ok:
-                            src = "분봉신호" if quick else "마감판단" if closing else \
-                                (EXT_NAME[self.ext_now(market)[0]] if self.ext_now(market) and not self.clock.open_now(market)
-                                 else "정기판단")
                             results.append(f"{tag}: {self.enter(plan, why, src)}")
                         else:
                             results.append(f"{tag}: 봇이 거절 (위험 규칙) — {plan.reason}")
@@ -1166,28 +1188,23 @@ class Bot:
             return "보유 안 함"
         if p.mode == "KEEP":
             return "원래 보유 종목(KEEP)은 이미 당일 정리 안 함"
-        if market != "KR":
-            return "미장은 스윙 안 함 (마감 전 정리)"
         if not closing:
-            return "스윙 결정은 15:00 마감 판단 때만"
-        try:
-            today = [c for c in self.m.minute_raw(code) if (9, 0) <= (c.ts.hour, c.ts.minute) < (15, 30)]
-            daily = self.m.daily_candles(code, 30)
-            idx = self.m.index_change("KOSDAQ" if "KOSDAQ" in str(self.m.stock_info([code]).get(code, {}).get("market", "")) else "KOSPI")
-        except Exception as e:
-            return f"스윙 판단 데이터 조회 실패 → 15:15 정리 ({e})"
-        if not today:
-            return "오늘 분봉 없음 → 15:15 정리"
-        d = swing_decision(p, today, daily, idx, self.cfg)
-        if d.action != "SWING":
-            return f"스윙 조건 미달 → 15:15 정리 ({d.reason})"
+            return "다음 날로 넘길지는 마감 판단 때만"
+        return self._carry(market, code, f"AI 판단: {why}")
+
+    def _carry(self, market: str, code: str, why: str) -> str:
+        """오늘 안 팔고 다음 날로 (손절·익절 주문은 그대로 서버에, 최대 N 거래일)."""
+        p = self.sleeve(market).positions.get(code)
+        if not p or p.mode != "DAY":
+            return "이미 다음 날로 넘김" if p else "보유 안 함"
         p.mode = "SWING"
-        p.stop = max(p.stop, d.new_stop or p.stop)
         self.reprotect(market, code, 8)
         self._save()
-        self.notify.send(f"🔵 [국장 스윙 전환] {p.name}({code}) 손절 {fmt(market, p.stop)} · 최대 "
-                         f"{self.cfg.swing.max_hold_days}거래일 · {why}")
-        return "스윙 전환"
+        price = self.prices(market).get(code) or p.entry
+        self.notify.send(f"🌙 다음 날로 | {MK_NAME[market]} {p.name}({code}) {p.qty}주 (지금 {price / p.entry - 1:+.1%})\n"
+                         f"🛑 손절 {fmt(market, p.stop)} · 🎯 익절 {fmt(market, p.tp2 if p.tp1_done else p.tp1)} 그대로 걸어둠 · "
+                         f"최대 {self.cfg.swing.max_hold_days}거래일\n📝 {why}")
+        return "다음 날로 넘김"
 
     # ================================================================ 감시 (매 틱)
     def monitor(self, market: str, now: datetime = None) -> None:
@@ -1313,10 +1330,19 @@ class Bot:
                 elif self.broker.real:
                     self.reprotect(market, code, 8)                      # 서버 조건주문 만료일 연장
 
-    def force_exit(self, market: str, swing_too: bool = False) -> None:
+    def force_exit(self, market: str, swing_too: bool = False, only: str = None) -> None:
+        """마감 정리: 수익 중이면 판다 (당일 판매). 손실 중이면 손해 보고 팔지 않고 다음 날로 (손절가는 그대로)."""
+        prices = self.prices(market)
         for code, p in list(self.sleeve(market).positions.items()):
-            if p.mode == "DAY" or (swing_too and p.mode == "SWING"):
-                self.exit_position(market, code, "당일 정리 시한" if market == "KR" else "미장 마감 전 정리 (오버나이트 안 함)")
+            if only and p.session != only:
+                continue
+            if not (p.mode == "DAY" or (swing_too and p.mode == "SWING")):
+                continue
+            price = prices.get(code) or 0
+            if price and price < p.entry * 1.002 and p.mode == "DAY":
+                self._carry(market, code, "마감 전 손실 중 → 손해 보고 팔지 않음 (손절가에 닿으면 그때 정리)")
+            else:
+                self.exit_position(market, code, "당일 정리 (수익 확정)")
 
     def _once(self, key: str) -> bool:
         if key in self.done:
@@ -1378,6 +1404,11 @@ class Bot:
                     continue
             else:
                 exit_at = s.close - timedelta(minutes=self.cfg.us_filter.exit_before_close_min)
+                closing_at = s.close - timedelta(minutes=self.cfg.us_filter.closing_review_before_min)
+                if now >= closing_at and now < exit_at and any(p.mode == "DAY" for p in sl.positions.values()) \
+                        and agent_ok and not self._busy() and self._once(f"US-{s.day}-closing"):
+                    self.start_cycle("US", closing=True)
+                    continue
             if now >= exit_at:
                 if any(p.mode == "DAY" for p in sl.positions.values()) and now >= self._exit_retry.get(mk, now):
                     self._exit_retry[mk] = now + timedelta(minutes=1)     # 못 판 게 남으면 1분마다 다시
@@ -1461,9 +1492,7 @@ class Bot:
         if exit_at and now >= exit_at:                         # 국장 애프터: 19:45 정리 (오버나이트 안 함)
             if self._ext_positions(mk) and now >= self._exit_retry.get(mk, now):
                 self._exit_retry[mk] = now + timedelta(minutes=1)
-                for code, p in list(sl.positions.items()):
-                    if p.session == "after":
-                        self.exit_position(mk, code, "애프터마켓 마감 전 정리 (오버나이트 안 함)")
+                self.force_exit(mk, only="after")
             return
         if not agent_ok or self._busy():
             return
