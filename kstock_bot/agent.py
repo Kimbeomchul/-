@@ -159,7 +159,7 @@ DEEP_EXTRA = {"day": "(미장 데이마켓) 토스 자체 시장이라 거래가
               "after": "(국장 애프터마켓) 19:45 에 봇이 강제로 정리하니 그 전에 1차 익절가가 나올 만한지, "
                        "장 마감 후 공시·뉴스로 움직이는 종목인지"}
 
-REVIEW = """너는 내 주식 단타 매매의 리스크 심사역이다. 지금은 {market} {phase} (한국시간 {now}).
+REVIEW = """너는 내 주식 단타 매매의 리스크 심사역이자 '두 번째 눈'이다. Claude 가 이미 본 걸 반복하지 말고, Claude 가 안 본 곳에서 함정을 찾아라. 지금은 {market} {phase} (한국시간 {now}).
 다른 AI(Claude)가 아래 매수안을 냈다. 로컬 봇의 {tools}{web}로 직접 확인하고 각 안을 승인할지 정해라.
 파일을 읽거나 명령을 실행하지 말고 이 도구만 써라. 도구는 8번 이내 ({timeout}초 안에 끝내야 함).
 
@@ -173,6 +173,12 @@ REVIEW = """너는 내 주식 단타 매매의 리스크 심사역이다. 지금
 
 ## 지금 상황 (봇이 미리 모은 정보)
 {snapshot}
+
+## Claude 가 이미 본 것 (같은 걸 다시 보지 말고, 안 본 곳 위주로 확인해라)
+{seen}
+
+## 종목별로 Claude 가 안 본 것 — 여기부터 확인 (두 번째 눈의 역할)
+{unseen}
 
 ## 심사 기준 — 하나라도 걸리면 거절
 - 오늘 안에 1차 익절가까지 갈 힘이 있나 (거래대금·변동성·재료). 하루 1%도 안 움직이는 대형주면 거절
@@ -205,6 +211,7 @@ class AgentResult:
     notes: List[str] = field(default_factory=list)       # 두 모델 합의 메모
     who: str = "claude"
     parts: list = field(default_factory=list)            # 합친 결과일 때: 모델별 원래 답 (로그에 각각 적음)
+    tool_args: list = field(default_factory=list)        # [(도구, 인자)] — Claude 가 본 것 (Codex 는 안 본 곳 위주로)
 
 
 def extract_json(text: str) -> Optional[dict]:
@@ -275,6 +282,10 @@ class CliAgent:
     def _calls_reset(self) -> None:
         if self.server:
             self.server.calls[self.who] = []
+            self.server.call_args[self.who] = []
+
+    def _call_args(self) -> list:
+        return list(self.server.call_args.get(self.who, [])) if self.server else []
 
     def _calls(self) -> List[str]:
         return list(self.server.calls.get(self.who, [])) if self.server else []
@@ -359,7 +370,7 @@ class ClaudeAgent(CliAgent):
             env = json.loads(out) if out.startswith("{") else {"result": out, "is_error": r.returncode != 0}
         except ValueError:
             env = {"result": out, "is_error": True}
-        res = AgentResult(False, model=model, seconds=sec, tools=self._calls(), who=self.who)
+        res = AgentResult(False, model=model, seconds=sec, tools=self._calls(), who=self.who, tool_args=self._call_args())
         text = str(env.get("result") or "")
         failed = bool(env.get("is_error")) or r.returncode != 0
         return self._finish(res, text, failed, err or str(env.get("subtype") or f"종료 코드 {r.returncode}"))
@@ -554,14 +565,47 @@ class Council:
         res = self.review(market, phase, snapshot, rules, cr, x_timeout, e.codex_effort if deep and not quick else None)
         return res
 
+    @staticmethod
+    def blind_spots(market: str, proposals: List[dict], tool_args: list) -> tuple:
+        """Claude 가 부른 도구를 종목별로 정리 → (본 것 요약, 종목별 안 본 것)."""
+        by: dict = {}
+        general = []
+        for name, args in tool_args or []:
+            args = args or {}
+            syms = args.get("symbols") or ([args["symbol"]] if args.get("symbol") else [])
+            label = name + (f"({args.get('interval')})" if args.get("interval") else "")
+            if not syms:
+                general.append(label)
+            for s in syms:
+                by.setdefault(str(s).upper() if market == "US" else str(s), []).append(label)
+        want = [("candles(1m)", "1분봉 — 지금 막 체결 흐름·윗꼬리"), ("candles(5m)", "5분봉 — 추세·VWAP 위치"),
+                ("candles(1d)", "일봉 — 전일·최근 고점 매물대, 며칠째 급등인지"),
+                ("orderbook", "호가 — 매도벽·호가 차이·잔량"), ("stock_info", "시총·투자경고·거래정지")]
+        want += [("investor_flows", "외인·기관 수급 (최근 며칠)"), ("news", "뉴스 — 재료가 진짜인지")] if market == "KR" \
+            else [("WebSearch", "웹 검색 — 급등 이유, 유상증자(offering)·희석, 실적 일정")]
+        seen_lines, unseen_lines = [], []
+        if general:
+            seen_lines.append("전체: " + ", ".join(sorted(set(general))))
+        for p in proposals:
+            sym = str(p.get("symbol", ""))
+            sym = sym.upper() if market == "US" else sym
+            got = by.get(sym, [])
+            seen_lines.append(f"{sym}: " + (", ".join(got) if got else "도구로 직접 본 것 없음 (스냅샷 숫자만)"))
+            miss = [desc for key, desc in want if key not in got and not (key == "WebSearch")]
+            if market == "US":
+                miss.append("웹 검색 — 급등 이유, 유상증자(offering)·희석, 실적 일정 (Claude 의 검색 여부는 기록 안 됨)")
+            unseen_lines.append(f"{sym}: " + " / ".join(miss))
+        return "\n".join(seen_lines), "\n".join(unseen_lines)
+
     def review_prompt(self, market: str, phase: str, snapshot: dict, rules: str, summary: str,
-                      proposals: List[dict], timeout: int) -> str:
+                      proposals: List[dict], timeout: int, tool_args: list = None) -> str:
+        seen, unseen = self.blind_spots(market, proposals, tool_args)
         return REVIEW.format(market=MARKET_NAME[market], phase=phase, now=now_kst().strftime("%Y-%m-%d %H:%M"),
                              tools=TOOLS_HINT, web="와 웹 검색" if self.codex.cfg.web_search else "", timeout=timeout,
                              principles=PRINCIPLES, summary=summary or "-",
                              proposals=json.dumps(proposals, ensure_ascii=False, indent=1),
                              snapshot=json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"), default=str),
-                             rules=f"- 봇 규칙: {rules}")
+                             rules=f"- 봇 규칙: {rules}", seen=seen or "-", unseen=unseen or "-")
 
     def review(self, market: str, phase: str, snapshot: dict, rules: str, cr: AgentResult,
                timeout: int = None, effort: str = None) -> AgentResult:
@@ -581,7 +625,7 @@ class Council:
         else:
             timeout = timeout or self.codex.cfg.timeout
             xr = self.codex.run(self.review_prompt(market, phase, snapshot, rules, str(cr.data.get("summary", "")),
-                                                   need, timeout), timeout, effort)
+                                                   need, timeout, cr.tool_args), timeout, effort)
             self.codex.save_raw(market, "심사", xr)
             if xr.ok:
                 approved, notes = apply_review(need, xr.data.get("reviews"))

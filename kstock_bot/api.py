@@ -17,6 +17,7 @@ class ToolServer:
         self.token = secrets.token_hex(16)
         self.log = log
         self.calls = {}                       # 판단 모델별로 이번 주기에 부른 도구 {"claude": [...], "codex": [...]}
+        self.call_args = {}                   # 같은 순서로 인자까지 {"claude": [(이름, 인자), ...]} — Codex 심사용
         outer = self
 
         class H(BaseHTTPRequestHandler):
@@ -54,7 +55,9 @@ class ToolServer:
                     n = int(self.headers.get("Content-Length") or 0)
                     req = json.loads(self.rfile.read(n) or b"{}")
                     name, args = req.get("name"), req.get("arguments") or {}
-                    outer.calls.setdefault(self.headers.get("X-Kstock-Agent") or "?", []).append(name)
+                    who = self.headers.get("X-Kstock-Agent") or "?"
+                    outer.calls.setdefault(who, []).append(name)
+                    outer.call_args.setdefault(who, []).append((name, args))
                     result = outer.tools.call(name, args)
                     self._send(200, {"ok": True, "result": result})
                 except TypeError as e:
