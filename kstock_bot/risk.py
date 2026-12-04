@@ -354,6 +354,18 @@ def plan_buy(req: dict, q: Quote, sleeve: SleeveState, scfg: SleeveConfig, uf: U
     q_weight = int(budget * wcap // limit)
     q_cash = int(max(0.0, free) // (limit * (1 + fee)))
     qty = min(q_risk, q_room, q_weight, q_cash)
+    # 최소 금액: 너무 작게 사면 익절해도 수수료 빼면 남는 게 없음 → 최소 금액까지 올리되, 손실 한도는 1.5배까지만 허용
+    min_value = max(budget * scfg.min_notional_pct, scfg.min_notional)
+    if 0 < qty * limit < min_value:
+        need = int(-(-min_value // limit))
+        # 위험 등급으로 줄인 수량이라도, 손절됐을 때 잃는 돈이 '보통' 1회 한도 안이면 최소 금액까지 올림
+        allow = max(risk_amt * scfg.min_size_risk_over, budget * scfg.risk_per_trade)
+        if need * R <= allow and need <= q_cash and need * R <= max(0.0, room):
+            plan.notes.append(f"최소 금액 {min_value:,.0f} 맞추려고 {qty}→{need}주 (손절 시 손실 {need * R:,.2f})")
+            qty = need
+        else:
+            return no(f"살 수 있는 금액 {qty * limit:,.0f} 이 최소 {min_value:,.0f} 보다 작음 — 손절폭이 넓어 수량이 적음. "
+                      f"수수료 빼면 남는 게 없어 안 삼 (손절을 더 가까운 근거로 잡으면 가능)")
     if qty < 1:
         what = {q_risk: "1회 손실 한도", q_room: "보유 종목 전체 손실 한도", q_weight: "종목 비중 한도",
                 q_cash: "현금"}[min(q_risk, q_room, q_weight, q_cash)]
