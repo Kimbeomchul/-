@@ -170,6 +170,7 @@ class Quote:
     prev_high: Optional[float] = None           # 전일 고가
     vwap: Optional[float] = None                # 오늘 정규장 VWAP
     book_ratio: Optional[float] = None          # 호가 매수잔량 / 매도잔량 (상위 5호가)
+    atr5_pct: Optional[float] = None            # 최근 1시간 5분봉 평균 진폭 (고가-저가)/종가
 
     @property
     def change(self) -> Optional[float]:
@@ -324,6 +325,9 @@ def plan_buy(req: dict, q: Quote, sleeve: SleeveState, scfg: SleeveConfig, uf: U
     elif tp1 / limit - 1 < scfg.min_tp1_pct:
         tp1 = ceil_px(mk, limit * (1 + scfg.min_tp1_pct))
         plan.notes.append(f"1차 익절 최소 +{scfg.min_tp1_pct:.1%} 로 올림 (수수료 감안)")
+    if tp1 - limit < scfg.min_tp1_r * R:
+        tp1 = limit + scfg.min_tp1_r * R
+        plan.notes.append(f"1차 익절을 손절폭×{scfg.min_tp1_r:g} 이상으로 올림 (손익비)")
     tp1 = ceil_px(mk, tp1)
     tp2 = _num(req.get("tp2")) or 0
     min_tp2 = max(tp1, limit + scfg.min_reward_r * R)

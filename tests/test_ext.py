@@ -288,6 +288,7 @@ def test_kr_candidates_carry_volume_and_flows(tmp_path):
     clock = VirtualClock(at(10, 0))
     with clock:
         bot = make_demo_bot(tmp_path / "h", clock, DAY)
+        bot.cfg.kr.min_amount = 0                                  # 데모 종목은 거래대금이 작음
         c = [x for x in bot.candidates("KR") if x["symbol"] == "900001"][0]
     assert "거래대금_억" in c and "거래량_20일평균대비" in c
     assert "외인_최근일_억" in c and "기관_5일_억" in c and any("외인순매수" in t for t in c["tags"])
@@ -416,3 +417,34 @@ def test_journal_export_and_readable_exit_titles(tmp_path):
         assert {"요약.txt", "거래별.json", "매매일지.jsonl", "설정.json", "실시간로그.txt"} <= set(names)
         s = z.read("요약.txt").decode("utf-8")
     assert "끝난 거래 1건 · 승률 100%" in s and "조건부계획" in s
+
+
+
+def test_momentum_score_prefers_movers_over_big_caps():
+    from kstock_bot.bot import Bot
+    from kstock_bot.config import kr_sleeve
+    sc = kr_sleeve()
+    big = {"change": 0.004, "tags": ["거래대금상위", "외인순매수300억"], "_mcap": 400e12}
+    mover = {"change": 0.08, "tags": ["거래량상위", "상승률상위"], "_mcap": 0.5e12}
+    assert Bot._momentum_score(mover, sc) > Bot._momentum_score(big, sc)
+    big_news = dict(big, change=0.05)                              # 대형주도 큰 재료(±3%)면 감점 없음
+    assert Bot._momentum_score(big_news, sc) > Bot._momentum_score(big, sc)
+
+
+def test_volatile_stock_gets_wider_stop_but_same_money_at_risk(tmp_path):
+    from kstock_bot.risk import Quote
+    clock = VirtualClock(at(10, 0))
+    with clock:
+        bot = make_demo_bot(tmp_path / "h", clock, DAY)
+        bot.tick(at(9, 59))
+        base = dict(price=10_000.0, prev_close=9_500.0, atr_pct=0.06, dollar_volume=1e11, spread_pct=0.001,
+                    market_cap=5e11)
+        bot.quote_facts = lambda sym: Quote(**base, atr5_pct=0.02)                  # 5분봉 진폭 2% → 상한 6%
+        req = {"symbol": "900005", "limit": 10_000, "stop": 9_450, "tp1": 10_200, "tp2": 10_800}
+        p = bot.plan_buy(req)
+        assert p.ok and p.stop == 9_450 and p.tier == "high", (p.reason, p.notes)   # 5.5% 손절 그대로 (상한 넓어짐)
+        assert p.tp1 >= 10_550 and any("손익비" in n for n in p.notes)              # 1차 익절 ≥ 손절폭
+        assert p.risk_amount <= 2_000_000 * 0.01 * 0.5 + 1                          # 잃는 돈은 '위험' 등급 한도
+        bot.quote_facts = lambda sym: Quote(**base, atr5_pct=0.004)                 # 조용한 종목은 기본 상한 3.5%
+        p2 = bot.plan_buy(req)
+        assert p2.ok and p2.stop > 9_600
