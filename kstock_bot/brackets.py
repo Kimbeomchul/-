@@ -37,6 +37,12 @@ def legs(pos: Position) -> List[dict]:
             {"qty": pos.qty - pos.tp1_qty, "tp": "tp2", "price": pos.tp2}]
 
 
+def net_exit_price(unit_cost: float, qty: int, target: float, sell_rate: float) -> float:
+    """USD 매수 총원가 기준. 예상 매도 비용과 센트 반올림 여유를 포함."""
+    proceeds = unit_cost * (1 + target)
+    return ceil_px("US", (proceeds + 0.01 / qty) / (1 - sell_rate))
+
+
 def breakeven(pos: Position, buffer: float) -> float:
     """1차 익절 후 손절가: 평단 + 비용 (손절돼도 본전). 원래 손절가보다 낮아지지는 않음."""
     return max(pos.stop, ceil_px(pos.market, pos.entry * (1 + buffer)))

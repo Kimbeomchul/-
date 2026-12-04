@@ -48,6 +48,7 @@ class FakeToss:
             cid = p.rsplit("/", 1)[1]
             if method == "DELETE":
                 self.deleted.append(cid)
+                self.co[cid]["status"] = "CANCELED"
                 return self.ok({"conditionalOrderId": cid})
             return self.ok({k: v for k, v in self.co[cid].items() if k != "_body"})
         if p == "/api/v1/orders" and method == "POST":
@@ -159,3 +160,68 @@ def test_us_limit_order_uses_cents(fake):
     b.buy("AAPL", 2, 231.5, wait_sec=0)
     body = [c[3] for c in fake.calls if c[1] == "/api/v1/orders" and c[0] == "POST"][0]
     assert body["price"] == "231.50" and body["orderType"] == "LIMIT"
+
+
+def test_stop_waits_for_cancel_confirmation_before_selling_remainder(fake, monkeypatch):
+    b, p = broker(), pos(qty=4, tp1_qty=4)
+    b.protect(p, 0.01)
+    order = {"orderId": "s1", "symbol": p.code, "side": "SELL", "status": "PENDING_CANCEL",
+             "orderedAt": (now_kst() - timedelta(minutes=1)).isoformat() + "+09:00",
+             "execution": {"filledQuantity": "1", "averageFilledPrice": "9650", "filledAmount": "9650"}}
+    fake.orders["s1"] = order
+    fake.co["co1"].update(status="COMPLETED")
+    fake.co["co1"]["second"]["triggeredOrderId"] = "s1"
+    assert b.poll_exits(p, 9600) == ([], False)
+    assert p.orders[0]["triggered"] == "s1" and len(fake.orders) == 1
+    with pytest.raises(toss.TossError):
+        b.unprotect(p)
+    order["status"] = "CANCELED"
+    exits, _ = b.poll_exits(p, 9600)
+    assert [(ex.kind, ex.fill.qty) for ex in exits] == [("STOP", 1), ("STOP", 3)]
+    assert not b.poll_exits(p, 9600)[0] and len(fake.orders) == 2
+
+
+def test_unconfirmed_order_blocks_duplicate_after_restart(fake, tmp_path, monkeypatch):
+    b = broker()
+    path = tmp_path / "pending_orders.json"
+    b.order_file = path
+    monkeypatch.setattr(b, "_finish", lambda *args: {"status": "PENDING_CANCEL"})
+    with pytest.raises(toss.TossError, match="미확정"):
+        b.buy("AAPL", 1, 150)
+    resumed = toss.TossBroker(b.c, b.m, order_file=path)
+    with pytest.raises(toss.TossError, match="확인 필요"):
+        resumed.buy("AAPL", 1, 150)
+    assert len(fake.orders) == 1
+
+
+def test_unconfirmed_protection_blocks_duplicate_after_restart(fake, tmp_path, monkeypatch):
+    b, p = broker(), pos()
+    b.order_file = tmp_path / "pending_orders.json"
+    original = b.c.call
+
+    def lose_reply(method, path, *args, **kwargs):
+        result = original(method, path, *args, **kwargs)
+        if method == "POST" and path == "/api/v1/conditional-orders":
+            raise TimeoutError()
+        return result
+
+    monkeypatch.setattr(b.c, "call", lose_reply)
+    with pytest.raises(TimeoutError):
+        b.protect(p, 0.01)
+    resumed = toss.TossBroker(b.c, b.m, order_file=b.order_file)
+    with pytest.raises(toss.TossError):
+        resumed.protect(p, 0.01)
+    with pytest.raises(toss.TossError):
+        resumed.sell(p.code, p.qty)
+    assert len(fake.co) == 1 and not fake.orders
+
+
+def test_filled_sell_is_blocked_until_accounted(fake, tmp_path):
+    b = broker()
+    b.order_file = tmp_path / "pending_orders.json"
+    fill = b.sell("AAPL", 1, wait_sec=0)
+    resumed = toss.TossBroker(b.c, b.m, order_file=b.order_file)
+    with pytest.raises(toss.TossError):
+        resumed.sell("AAPL", 1, wait_sec=0)
+    resumed.confirm_fill_recorded(fill)
+    assert not toss.TossBroker(b.c, b.m, order_file=b.order_file).pending

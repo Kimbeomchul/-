@@ -129,6 +129,7 @@ class PaperBroker:
     def protect(self, pos: Position, slip: float = 0.0, expire_days: int = 1) -> bool:
         pos.guard = "paper"
         pos.orders = [{"id": "paper", "qty": l["qty"], "tp": l["tp"]} for l in legs(pos)]
+        pos.paper_guard_since = now_kst().isoformat(timespec="microseconds")
         if not pos.last_check:
             pos.last_check = now_kst().isoformat(timespec="seconds")
         return True
@@ -143,7 +144,8 @@ class PaperBroker:
             bars = self.m.minutes(pos.code, max(60, min(gap, 900))) if hasattr(self.m, "minutes") else []
         except Exception:
             bars = []
-        out = [b for b in bars if b.ts >= since - timedelta(minutes=1)]
+        active = datetime.fromisoformat(pos.paper_guard_since or pos.opened) if (pos.paper_guard_since or pos.opened) else since
+        out = [b for b in bars if b.ts >= active and since < b.ts + timedelta(minutes=1) <= now_kst()]
         if pos.market == "KR":                   # 국장 조건주문은 KRX 정규장에서만 발동
             out = [b for b in out if (9, 0) <= (b.ts.hour, b.ts.minute) < (15, 30)]
         return out

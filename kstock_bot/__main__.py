@@ -15,9 +15,9 @@
 
 옵션
   --market kr|us|all   어느 시장을 돌릴지 (기본 all)
-  --interval 분        Claude 판단 주기 (기본 15분)
+  --interval 분        정기 판단 주기 (기본 15분)
   --no-claude          판단 끄기 (신규 매수 없음, 보유 종목 손절·익절만 관리)
-  --no-codex           Codex 두 번째 의견 끄기 (Claude 혼자 판단)
+  --no-codex           Codex 끄기 (기본 초단타 신규 진입 보류, --runner 에서는 Claude 단독)
   --runner             초단타 모드(기본) 대신 이익을 길게 가져가는 모드 (1/3 익절·3R·동시 4종목)
   --no-ext             미장 프리마켓·국장 애프터마켓 매매 끄기 (기본은 켜짐: 한 번에 1종목, 소액, Opus 로 깊게 분석)
   --adopt              원래 갖고 있던(봇이 안 산) 종목도 봇이 손절·익절 걸고 관리
@@ -32,10 +32,28 @@ import os
 import shutil
 import sys
 import tempfile
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
 from .config import Config
+
+
+@contextmanager
+def _run_lock(home: Path):
+    """Hold an OS lock for this trading directory until the process exits."""
+    with (home / "run.lock").open("a+b") as handle:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as err:
+            raise SystemExit(f"실행 잠금 획득 실패 ({home}). 같은 기록 폴더의 실행 중인 봇을 확인하세요: {err}") from None
+        yield
 
 
 def _utf8_console() -> None:
@@ -83,7 +101,7 @@ def _confirm_real(cfg: Config, broker) -> None:
             continue
         b = cash * s.use_pct
         print(f"   {'국장(원화)' if mk == 'KR' else '미장(달러)'} 주문 가능 {money(cur, cash)} → 운용 {money(cur, b)}"
-              f" · 1회 최대 손실 약 {money(cur, b * s.risk_per_trade)} · 하루 손실 한도 {money(cur, b * s.daily_loss_limit)}")
+              f" · 1회 손실 예산 약 {money(cur, b * s.risk_per_trade)} · 하루 손실 한도 {money(cur, b * s.daily_loss_limit)}")
     print("   미장은 달러 잔고로만 삽니다 (자동 환전 안 함 → 토스 앱에서 미리 달러로 바꿔두세요).")
     print("   봇이 산 종목만 관리합니다. 원래 갖고 있던 종목은 --adopt 를 줘야만 손절·익절을 겁니다.")
     print("   모의투자로 먼저 확인하려면 Ctrl+C 후 --test 로 실행하세요.")
@@ -181,7 +199,7 @@ def main() -> None:
     ap.add_argument("--market", choices=["kr", "us", "all"], default="all", help="돌릴 시장")
     ap.add_argument("--interval", type=int, default=0, help="판단 주기(분), 기본 15")
     ap.add_argument("--no-claude", action="store_true", help="판단 끄기")
-    ap.add_argument("--no-codex", action="store_true", help="Codex 두 번째 의견 끄기")
+    ap.add_argument("--no-codex", action="store_true", help="Codex 끄기 (기본 초단타 신규 진입 보류)")
     ap.add_argument("--adopt", action="store_true", help="원래 갖고 있던 종목도 봇이 관리")
     ap.add_argument("--no-ext", action="store_true", help="미장 프리마켓·국장 애프터마켓 매매 끄기 (정규장만)")
     ap.add_argument("--runner", action="store_true", help="초단타 모드 끄기 → 이익 길게 가져가는 모드 (1/3 익절·3R)")
@@ -199,7 +217,7 @@ def main() -> None:
         from .config import apply_scalp
         apply_scalp(cfg)
     if args.no_ext:
-        cfg.ext.us_premarket = cfg.ext.kr_aftermarket = False
+        cfg.ext.us_daymarket = cfg.ext.us_premarket = cfg.ext.kr_aftermarket = False
 
     if args.demo:
         from .demo import run_demo
@@ -254,6 +272,11 @@ def main() -> None:
             backfill(market, codes, root, args.days)
         return
 
+    with _run_lock(home):
+        _run_bot(client, market, cfg, home, args)
+
+
+def _run_bot(client, market, cfg, home, args):
     if args.test:
         from .broker import PaperBroker
         usd = 0.0
@@ -267,7 +290,7 @@ def main() -> None:
         title, start = "모의투자 (가짜돈)", broker.start
     else:
         from .toss import TossBroker
-        broker = TossBroker(client, market)
+        broker = TossBroker(client, market, order_file=home / "pending_orders.json")
         _confirm_real(cfg, broker)
         title, start = "실거래", None
     bot, server = build(market, broker, cfg, home, args, title=title, paper_start=start)

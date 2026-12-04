@@ -17,7 +17,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from .brackets import Exit, breakeven, split_tp1
+from .brackets import Exit, breakeven, net_exit_price, split_tp1
 from .collector import collect_day
 from .config import Config
 from .journal import Journal
@@ -91,7 +91,7 @@ class Bot:
 
     def fee(self, market: str) -> float:
         try:
-            return float(self.broker.fee_rates().get(market) or (0.00015 if market == "KR" else 0.001))
+            return float(self.broker.fee_rates().get(market, 0.00015 if market == "KR" else 0.001))
         except Exception:
             return 0.00015 if market == "KR" else 0.001
 
@@ -167,7 +167,26 @@ class Bot:
             return False, f"이번 {name} 진입 {e.max_entries}번 다 씀"
         return True, ""
 
-    def entry_window(self, market: str, now: datetime = None) -> tuple:
+    def _paper_inverse_signal(self, now):
+        """KODEX 200을 코스피200 대용으로 사용. 완성된 5분봉과 현재가가 함께 저점을 이탈해야 함."""
+        if self.broker.real or not self.cfg.codex.primary:
+            return False
+        session = self.clock.open_now("KR", now)
+        end = now.replace(minute=now.minute // 5 * 5, second=0, microsecond=0)
+        start = end - timedelta(minutes=15)
+        if not session or start < session.open:
+            return False
+        try:
+            bars = [c for c in self.m.minutes("069500", 22) if start <= c.ts < end]
+            if len(bars) != 15 or any(c.ts != start + timedelta(minutes=i) for i, c in enumerate(bars)):
+                return False
+            pivot = min(c.low for c in bars[5:10])
+            return (max(c.high for c in bars[5:10]) < max(c.high for c in bars[:5])
+                    and 0 < bars[-1].close < pivot and 0 < self.m.last_price("069500") < pivot)
+        except (OSError, ValueError, KeyError, RuntimeError):
+            return False
+
+    def entry_window(self, market: str, now: datetime = None, symbol: str = None) -> tuple:
         """장 시간 + 보강 규칙 (연속 손절 쿨다운 · 하루 매수 횟수 · 장 분위기 · 경제지표 발표 시간)."""
         now = now or now_kst()
         ok, why = self._session_window(market, now)
@@ -180,7 +199,10 @@ class Bot:
         if sl.entries_today >= g.max_entries_per_day:
             return False, f"오늘 매수 {sl.entries_today}번 (하루 최대 {g.max_entries_per_day}번)"
         level, txt = self.regime(market, now)
-        if level == "bad":
+        inverse = market == "KR" and symbol in (None, "114800") and level in ("weak", "bad") and self._paper_inverse_signal(now)
+        if symbol == "114800" and not inverse:
+            return False, "114800 모의 하락 신호 없음"
+        if level == "bad" and not inverse:
             return False, f"장 분위기 나쁨 ({txt}) → 신규 매수 중단"
         ev = self.event_now(market, now)
         if ev:
@@ -257,7 +279,7 @@ class Bot:
         s = self.clock.open_now(market, now)
         if not s:
             ext = self.ext_now(market, now)
-            if ext:
+            if ext and not self.cfg.sleeve(market).net_target:
                 return self._ext_entry_window(market, ext[0], ext[1], now)
             return False, f"{MK_NAME[market]} 장 시간이 아님"
         if market == "KR":
@@ -378,6 +400,17 @@ class Bot:
             budget, cash = self.budget(mk, prices)
         except Exception as e:
             return BuyPlan(False, f"시세/잔고 조회 실패: {e}", symbol=sym, market=mk)
+        if getattr(self.broker, "pending", {}):
+            return BuyPlan(False, "미확정 주문 대조 필요", symbol=sym, market=mk)
+        if sym == "114800" and self.broker.real:
+            return BuyPlan(False, "114800은 모의검증 전용", symbol=sym, market=mk)
+        if scfg.net_target:
+            if not self.clock.open_now(mk, now):
+                return BuyPlan(False, "순익 단타는 정규장만 진입", symbol=sym, market=mk)
+            if q.spread_pct is None or not 0 <= q.spread_pct <= 0.004 or not q.dollar_volume or q.dollar_volume < scfg.min_amount:
+                return BuyPlan(False, "당일 거래대금 또는 호가 유동성 부족", symbol=sym, market=mk)
+            if req.get("_trigger") and q.price < req["_trigger"]:
+                return BuyPlan(False, "계획 돌파 가격 이탈", symbol=sym, market=mk)
         if q.atr_pct is not None and q.atr_pct < scfg.min_atr_pct and abs(q.change or 0) < scfg.issue_move_pct:
             return BuyPlan(False, f"변동성이 너무 낮음 (최근 하루 평균 진폭 {q.atr_pct:.1%} < {scfg.min_atr_pct:.1%}, "
                                   f"오늘 {(q.change or 0):+.1%}) — 단타에 안 맞음. 오늘 ±{scfg.issue_move_pct:.0%} 넘게 "
@@ -409,7 +442,16 @@ class Bot:
             if cap > scfg.max_stop_pct:
                 scfg = dataclasses.replace(scfg, max_stop_pct=cap)
                 extra.append(f"5분봉 진폭 {q.atr5_pct:.1%} → 손절폭 상한 {cap:.1%} (수량 줄여 손실 금액은 동일)")
-        plan = plan_buy(req, q, sleeve, scfg, uf, budget, cash, prices, self.fee(mk), self.entry_window(mk, now))
+        if scfg.net_target and self.broker.real:
+            try:
+                fee = self.broker.fee_rates()[mk]
+                if not 0 <= fee < 1:
+                    raise ValueError("잘못된 요율")
+            except (KeyError, ValueError, TypeError, OSError, RuntimeError):
+                return BuyPlan(False, "미장 계좌 수수료율 확인 대기", symbol=sym, market=mk)
+        else:
+            fee = self.fee(mk)
+        plan = plan_buy(req, q, sleeve, scfg, uf, budget, cash, prices, fee, self.entry_window(mk, now, sym))
         if plan.ok:
             why = self._entry_check(mk, q, plan)
             if why:
@@ -428,8 +470,9 @@ class Bot:
         """A급 = 분봉 신호/조건부 계획 돌파 + Codex 승인 + 장 분위기 정상 + 정규장 + (국장) 외인·기관 매수."""
         if req.get("_source") not in ("분봉신호", "조건부계획"):
             return False, "분봉 신호나 조건부 계획 돌파가 아님"
-        if "Codex 승인" not in str(req.get("reason", "")):
-            return False, "Codex 승인 없음"
+        reviewer = "Claude" if self.cfg.codex.primary else "Codex"
+        if f"{reviewer} 승인" not in str(req.get("reason", "")):
+            return False, f"{reviewer} 승인 없음"
         if level != "ok":
             return False, "장 분위기가 정상이 아님"
         if not self.clock.open_now(mk, now):
@@ -456,6 +499,10 @@ class Bot:
     # ================================================================ Claude 에게 주는 정보
     def rules_text(self, market: str) -> str:
         s = self.cfg.sleeve(market)
+        if s.net_target:
+            return (f"미국 정규장 초단타. 수수료 포함 매수 원가 대비 예상 매도비용 차감 후 +{s.net_target:.1%} 전량 지정가 익절. "
+                    f"15분 이내 당일 청산, 동시 {s.max_positions}종목. 좁은 호가와 충분한 거래대금, 가까운 손절 자리가 "
+                    "있는 후보만 검증하라. 미리 검증한 조건부 돌파 계획을 우선하라.")
         mode = ("[초단타 모드] 변동성 큰 종목 여러 개를 소액씩 5~30분 짧게: 1R 에서 절반 익절·2차 익절 2R, 1차 익절 뒤 손절가는 "
                 "최근 3분 저점 따라 바짝. 지금 터지는 종목을 넓게 보고 조건부 계획(plans)을 최대 8개까지 적극적으로 걸어라. "
                 "한 번에 여러 종목 동시 보유 가능 (전체 손절 위험 합계로 제한). ") if self.cfg.strategy == "scalp" else ""
@@ -605,6 +652,10 @@ class Bot:
             out.sort(key=lambda x: (-x["score"], -(x.get("amount") or 0)))
         for x in out:
             x.pop("_mcap", None)
+        if market == "KR":
+            out = [row for row in out if row["symbol"] != "114800"]
+            if self.regime(market)[0] in ("weak", "bad") and self._paper_inverse_signal(now_kst()):
+                out.insert(0, {"symbol": "114800", "name": "KODEX 인버스", "tags": ["모의 전용 · 코스피200 저점 이탈"]})
         return out
 
     @staticmethod
@@ -657,9 +708,11 @@ class Bot:
         cache[sym] = (now, out)
         return out
 
-    def snapshot(self, market: str) -> dict:
+    def snapshot(self, market: str, candidates=None) -> dict:
         snap = {"account": self.account_view([market]).get(market), "market": self.market_overview(market),
-                "candidates": self.candidates(market)}
+                "candidates": self.candidates(market) if candidates is None else candidates}
+        if self.journal.recent[market]:
+            snap["recent_trade_reviews"] = list(self.journal.recent[market])
         b = self.state.brief.get(market)
         s = self.clock.session(market)
         if b and s and b.get("day") == s.day:
@@ -675,7 +728,7 @@ class Bot:
 
     # ================================================================ Claude 호출 (백그라운드)
     def _busy(self) -> bool:
-        return self._job is not None and self._job.is_alive()
+        return self._job_result is not None or (self._job is not None and self._job.is_alive())
 
     def _launch(self, kind: str, market: str, fn) -> None:
         def work():
@@ -684,6 +737,7 @@ class Bot:
             except Exception as e:
                 self._job_result = (kind, market, None, e)
         self._job_result = None
+        self._job_started = _time.monotonic()
         if self.async_agent:
             self._job = threading.Thread(target=work, daemon=True)
             self._job.start()
@@ -692,12 +746,20 @@ class Bot:
             self._collect_job()
 
     def _collect_job(self) -> None:
-        if self._busy() or self._job_result is None:
+        if (self._job and self._job.is_alive()) or self._job_result is None:
             return
         kind, market, res, err = self._job_result
         self._job_result, self._job = None, None
+        if self.cfg.codex.primary and kind in ("scan", "quick", "cycle") and _time.monotonic() - self._job_started > 75:
+            self.notify.send("판단 시세가 75초 이상 경과하여 폐기", push=False)
+            return
         if err:
-            self.notify.send(f"⚠️ Claude {kind} 처리 오류: {err}")
+            self.notify.send(f"⚠️ AI {kind} 처리 오류: {err}")
+            return
+        if kind == "scan":
+            sigs, ext = res
+            if sigs:
+                self._dispatch_signals(market, now_kst(), ext, sigs)
             return
         if kind == "brief":
             self._apply_brief(market, res)
@@ -705,10 +767,12 @@ class Bot:
             self.apply_cycle(market, res, closing=(kind == "closing"), quick=(kind == "quick"))
 
     def start_brief(self, market: str, s: Session) -> None:
-        snap = {"account": self.account_view([market]).get(market), "market": self.market_overview(market),
-                "candidates": self.candidates(market)}
-        self.notify.send(f"🧠 {MK_NAME[market]} 장전 브리핑 요청 ({self.cfg.claude.brief_model}) — 개장 {s.open:%H:%M}")
-        self._launch("brief", market, lambda: self.agent.brief(market, snap, f"{s.open:%H:%M}"))
+        def brief():
+            snap = {"account": self.account_view([market]).get(market), "market": self.market_overview(market),
+                    "candidates": self.candidates(market)}
+            return self.agent.brief(market, snap, f"{s.open:%H:%M}")
+        self.notify.send(f"🧠 {MK_NAME[market]} 장전 브리핑 요청 · 개장 {s.open:%H:%M}", push=False)
+        self._launch("brief", market, brief)
 
     def _apply_brief(self, market: str, res) -> None:
         s = self.clock.session(market)
@@ -746,7 +810,12 @@ class Bot:
             if sym in sl.positions or sym in sl.stopped_today:
                 continue
             limit = _num(p.get("limit")) or trig * 1.003
-            valid = max(5, min(60, int(_num(p.get("valid_min")) or 30)))
+            if self.cfg.sleeve(market).net_target and trig > limit:
+                continue
+            if sym not in book and len(book) >= sc.plan_max:
+                continue
+            max_valid = 5 if self.cfg.sleeve(market).net_target else 60
+            valid = max(1, min(max_valid, int(_num(p.get("valid_min")) or 30)))
             book[sym] = {"symbol": sym, "name": names.get(sym, sym), "trigger": trig, "limit": max(limit, trig),
                          "stop": stop, "tp1": p.get("tp1"), "tp2": p.get("tp2"), "risk": p.get("risk", "normal"),
                          "reason": str(p.get("reason", ""))[:200], "expires": now + timedelta(minutes=valid),
@@ -768,8 +837,8 @@ class Bot:
                 continue
             if now < p["next"]:
                 continue
-            p["next"] = now + timedelta(seconds=20)
-            ok, why = self.entry_window(market, now)
+            p["next"] = now + timedelta(seconds=3 if self.cfg.sleeve(market).net_target else 20)
+            ok, why = self.entry_window(market, now, sym)
             if not ok:
                 continue
             try:
@@ -777,6 +846,8 @@ class Bot:
             except Exception:
                 continue
             if len(bars) < 10:
+                continue
+            if self.cfg.sleeve(market).net_target and not timedelta(0) <= now - bars[-1].ts <= timedelta(seconds=90):
                 continue
             price = bars[-1].close
             if price < p["trigger"]:
@@ -794,7 +865,7 @@ class Bot:
                 continue
             limit = min(p["limit"], ceil_px(market, price * 1.003))
             req = {"symbol": sym, "limit": limit, "stop": p["stop"], "tp1": p["tp1"], "tp2": p["tp2"], "risk": p["risk"],
-                   "_source": "조건부계획", "reason": p["reason"]}
+                   "_source": "조건부계획", "_trigger": p["trigger"], "reason": p["reason"]}
             plan = self.plan_buy(req, now)
             tag = f"{p['name']}({sym})"
             if not plan.ok:
@@ -803,9 +874,17 @@ class Bot:
                 del book[sym]
                 continue
             with self.lock:
+                if now_kst() >= p["expires"]:
+                    del book[sym]
+                    continue
+                plan.trigger, plan.expires = p["trigger"], p["expires"]
                 r = self.enter(plan, f"[조건부 계획 돌파 · 거래량 {vol_x:.1f}배] {p['reason']}", "조건부계획")
-            self.notify.send(f"🎯 [{MK_NAME[market]} 조건부 매수] {tag} {fmt(market, p['trigger'])} 돌파 · 거래량 {vol_x:.1f}배 → {r}")
-            if sym in self.sleeve(market).positions:
+            entered = sym in self.sleeve(market).positions
+            if entered or p.get("last_result") != r:
+                self.notify.send(f"🎯 [{MK_NAME[market]} 조건부 매수] {tag} {fmt(market, p['trigger'])} 돌파 · 거래량 {vol_x:.1f}배 → {r}",
+                                 push=entered)
+                p["last_result"] = r
+            if entered:
                 del book[sym]
 
     # ================================================================ 분봉 스캐너 → 바로 판단
@@ -828,7 +907,10 @@ class Bot:
             if seen and now - seen < timedelta(minutes=sc.symbol_cooldown_min):
                 continue
             try:
-                sig = scan_bars(self.m.minutes(sym, 30), sc.vol_mult, sc.max_jump)
+                bars = self.m.minutes(sym, 30)
+                if self.cfg.sleeve(market).net_target and (not bars or not timedelta(0) <= now_kst() - bars[-1].ts <= timedelta(seconds=90)):
+                    continue
+                sig = scan_bars(bars, sc.vol_mult, sc.max_jump)
             except Exception:
                 continue
             if sig:
@@ -845,6 +927,9 @@ class Bot:
         self._trig_times[market] = recent
         if len(recent) >= sc.max_per_hour or (recent and now - recent[-1] < timedelta(minutes=sc.min_gap_min)):
             return False
+        if self.async_agent and self.cfg.codex.primary:
+            self._launch("scan", market, lambda: (self.scan(market, now), ext))
+            return True
         try:
             sigs = self.scan(market, now)
         except Exception as e:
@@ -852,11 +937,14 @@ class Bot:
             return False
         if not sigs:
             return False
+        self._dispatch_signals(market, now, ext, sigs)
+        return True
+
+    def _dispatch_signals(self, market, now, ext, sigs):
         for x in sigs:
             self._sig_seen[x["symbol"]] = now
-        recent.append(now)
+        self._trig_times[market].append(now)
         self.start_cycle(market, ext=ext, signals=sigs)
-        return True
 
     def start_cycle(self, market: str, closing: bool = False, ext: str = None, signals: List[dict] = None) -> None:
         if signals:
@@ -869,17 +957,14 @@ class Bot:
         ok, why = self.entry_window(market)
         if not closing and not ok:
             phase += f" — 신규 매수 불가: {why} (보유 종목 관리만)"
-        snap = self.snapshot(market)
-        rules = self.rules_text(market)
-        self.notify.send(self._cycle_line(market, phase), push=False)
-        if signals:
-            snap["signals"] = signals
-            self._launch("quick", market, lambda: self.agent.cycle(market, phase, snap, rules, False, deep=ext, quick=True))
-        elif ext:
-            self._launch("cycle", market, lambda: self.agent.cycle(market, phase, snap, rules, False, deep=ext))
-        else:
-            self._launch("closing" if closing else "cycle", market,
-                         lambda: self.agent.cycle(market, phase, snap, rules, closing))
+        def analyze():
+            self.notify.send(self._cycle_line(market, phase), push=False)
+            snap = self.snapshot(market, signals if self.cfg.codex.primary and signals else None)
+            if signals:
+                snap["signals"] = signals
+            return self.agent.cycle(market, phase, snap, self.rules_text(market), closing,
+                                    deep=ext, quick=bool(signals))
+        self._launch("quick" if signals else "closing" if closing else "cycle", market, analyze)
 
     def _cycle_line(self, market: str, phase: str) -> str:
         """판단을 요청할 때 한 줄: 누구에게 · 지금 보유·손익 (봇이 살아 있는지도 보임)."""
@@ -917,7 +1002,8 @@ class Bot:
                 self.notify.send(f"(판단 기록 실패: {e})", push=False)
         notes = getattr(res, "notes", None)
         if notes:
-            self.notify.send(f"🤝 [{MK_NAME[market]} Codex 심사 결과] 승인된 매수만 실행\n"
+            reviewer = "Claude" if self.cfg.codex.primary else "Codex"
+            self.notify.send(f"🤝 [{MK_NAME[market]} {reviewer} 심사 결과] 승인된 매수만 실행\n"
                              + "\n".join("• " + n for n in notes), push=False)
 
     # ================================================================ Claude 답 실행
@@ -927,9 +1013,10 @@ class Bot:
         if not res or not res.ok:
             err = res.error if res else "응답 없음"
             if res and res.limit_hit:
-                self.state.claude_cooldown_until = stamp() if not self.agent.cooldown_until else \
-                    self.agent.cooldown_until.isoformat(timespec="seconds")
-                self.notify.send(f"⏸️ Claude 사용 한도 도달 → {self.state.claude_cooldown_until[11:16]}까지 판단 쉼 "
+                until = self.agent.cooldown_until.isoformat(timespec="seconds") if self.agent.cooldown_until else stamp()
+                lead = "Codex" if self.cfg.codex.primary else "Claude"
+                setattr(self.state, lead.lower() + "_cooldown_until", until)
+                self.notify.send(f"⏸️ {lead} 사용 한도 도달 → {until[11:16]}까지 판단 쉼 "
                                  f"(보유 종목 손절·익절은 계속 자동)")
             else:
                 self.notify.send(f"📌 [{MK_NAME[market]} 실행] 판단 실패 ({err[:120]}) → 이번 주기 매매 없음 "
@@ -963,8 +1050,8 @@ class Bot:
                             results.append(f"{tag}: 봇이 거절 (위험 규칙) — {plan.reason}")
                     elif act == "SELL":
                         if sym in self.sleeve(market).positions:
-                            self.exit_position(market, sym, f"AI 판단 매도: {why}")
-                            results.append(f"{tag}: 전량 매도 실행")
+                            closed = self.exit_position(market, sym, f"AI 판단 매도: {why}")
+                            results.append(f"{tag}: " + ("전량 매도 체결" if closed else "매도 미완료, 잔량 확인 대기"))
                         else:
                             results.append(f"{tag}: 보유 안 함")
                     elif act == "ADJUST":
@@ -991,6 +1078,26 @@ class Bot:
     def enter(self, plan: BuyPlan, reason: str, source: str = "정기판단") -> str:
         mk, scfg = plan.market, self.cfg.sleeve(plan.market)
         sleeve = self.sleeve(mk)
+        name = self.name(plan.symbol)
+        if scfg.net_target:
+            # 마지막 주문 가능 가격과 호가 잔량만 재조회. 느린 AI/분봉 요청은 주문 경로 밖에서 완료.
+            try:
+                book = self.m.orderbook(plan.symbol)
+                ask, bid = book.get("ask"), book.get("bid")
+                if not (ask and bid and 0 < bid <= ask <= plan.limit and ask / bid - 1 <= 0.004):
+                    return "최신 호가가 승인 범위를 이탈하여 매수 보류"
+                if bid <= plan.stop:
+                    return "최신 매수 호가가 손절 기준을 이탈하여 매수 보류"
+                if sum(q for px, q in book.get("asks", []) if px <= plan.limit) < plan.qty:
+                    return "지정가 내 매도 잔량이 부족하여 매수 보류"
+                if plan.trigger and bid < plan.trigger:
+                    return "최신 매수 호가가 돌파 가격 아래로 복귀"
+                if plan.expires and now_kst() >= plan.expires:
+                    return "조건부 계획 만료"
+                if not self._session_window(mk)[0] or not self.clock.open_now(mk):
+                    return "정규장 진입 시간 종료"
+            except Exception as e:
+                return f"주문 직전 호가 확인 실패: {e}"
         try:
             fill = self.broker.buy(plan.symbol, plan.qty, plan.limit, wait_sec=scfg.entry_wait_sec)
         except Exception as e:
@@ -998,10 +1105,16 @@ class Bot:
             return f"주문 실패 {e}"
         if not fill:
             return f"{scfg.entry_wait_sec}초 안에 지정가 {fmt(mk, plan.limit)} 체결 안 됨 → 취소"
-        name = self.name(plan.symbol)
         pos = Position(plan.symbol, name, fill.price, fill.qty, plan.stop, plan.tp1, plan.tp2,
                        now_kst().isoformat(timespec="minutes"), cost_basis=fill.net / fill.qty, market=mk,
                        risk=plan.tier, tp1_qty=split_tp1(fill.qty, scfg.tp1_fraction), reason=reason)
+        pos.initial_qty = fill.qty
+        if scfg.net_target:
+            pos.net_target = scfg.net_target
+            pos.tp1 = pos.tp2 = net_exit_price(pos.cost_basis, fill.qty, scfg.net_target,
+                                               plan.commission + scfg.sell_levy)
+            pos.tp1_qty = fill.qty
+            pos.opened = now_kst().isoformat(timespec="seconds")
         ext = None if self.clock.open_now(mk) else self.ext_now(mk)
         if ext:
             pos.session = ext[0]
@@ -1009,29 +1122,42 @@ class Bot:
             self._ext_entries[key] = self._ext_entries.get(key, 0) + 1
         sleeve.positions[plan.symbol] = pos
         sleeve.entries_today += 1
-        self.ledger.record(fill, name, f"Claude 매수 [{TIER_NAMES[plan.tier]}]"
-                           f"{' [' + EXT_NAME[ext[0]] + ']' if ext else ''} {reason}")
+        self._save()
+        if hasattr(self.broker, "confirm_fill_recorded"):
+            self.broker.confirm_fill_recorded(fill)
         if self._local_only(pos):         # 국장 애프터: 토스 조건주문이 정규장에서만 발동 → 봇이 직접 감시
             pos.guard, pos.orders, protected = "local", [], False
         else:
-            protected = self.broker.protect(pos, scfg.stop_limit_slip, 1)
+            try:
+                protected = self.broker.protect(pos, scfg.stop_limit_slip, 1)
+            except Exception as e:
+                if plan.symbol not in getattr(self.broker, "pending", {}):
+                    raise
+                protected = False
+                self.notify.send(f"⚠️ 매수 체결 {plan.symbol} · 보호주문 등록 여부 미확정. 토스 주문내역 대조 필요 ({e})")
         self._save()
+        self.ledger.record(fill, name, f"AI 매수 [{TIER_NAMES[plan.tier]}]"
+                           f"{' [' + EXT_NAME[ext[0]] + ']' if ext else ''} {reason}")
         pct = lambda p: f"{p / fill.price - 1:+.1%}"
         tag = "실거래 체결" if self.broker.real else "가상 체결"
         guard = {"server": "토스 서버에 OCO 매도주문 등록 완료", "paper": "모의 OCO 등록",
                  "local": "봇이 10초마다 직접 감시 → 닿으면 지정가 매도 (애프터마켓은 서버 조건주문이 안 됨)"
                  if pos.session == "after" else "⚠️ 서버 조건주문 실패 → 봇이 직접 감시"}[pos.guard]
+        if plan.symbol in getattr(self.broker, "pending", {}):
+            guard = "⚠️ 보호주문 미확정 · 실계좌 대조 필요"
         notes = ("\n📝 " + " / ".join(plan.notes)) if plan.notes else ""
         level, rtxt = self.regime(mk)
         self.journal.write({"type": "entry", "market": mk, "symbol": plan.symbol, "name": name, "qty": fill.qty,
                             "price": fill.price, "stop": pos.stop, "tp1": pos.tp1, "tp2": pos.tp2, "tier": plan.tier,
                             "session": pos.session, "source": source, "regime": level, "regime_txt": rtxt,
                             "reason": reason, "notes": plan.notes, "real": self.broker.real})
-        half = pos.tp1_qty if fill.qty > 1 else fill.qty
+        target_text = (f"예상 순익 +{pos.net_target:.1%} · {fmt(mk, pos.tp1)} 전량 지정가"
+                       if pos.net_target else
+                       f"1차 익절 {fmt(mk, pos.tp1)} ({pct(pos.tp1)}) {pos.tp1_qty}주 → 2차 {fmt(mk, pos.tp2)}")
         self.notify.send(
             f"🟢 매수 | {MK_NAME[mk]} {name}({plan.symbol})\n"
             f"{fill.qty}주 × {fmt(mk, fill.price)} = {money(fill.currency, fill.net)}  ({tag} · 위험 {TIER_NAMES[plan.tier]} · {source})\n"
-            f"🎯 익절  {fmt(mk, pos.tp1)} ({pct(pos.tp1)}) {half}주 → {fmt(mk, pos.tp2)} ({pct(pos.tp2)}) 나머지\n"
+            f"🎯 {target_text}\n"
             f"🛑 손절  {fmt(mk, pos.stop)} ({pct(pos.stop)}) · 최대 {money(fill.currency, -(fill.price - pos.stop) * fill.qty, True)}\n"
             f"💡 {reason}\n"
             f"⚙️ {guard}{notes}")
@@ -1041,6 +1167,12 @@ class Bot:
     def _record_exit(self, market: str, code: str, ex: Exit, label: str) -> float:
         sleeve = self.sleeve(market)
         p = sleeve.positions[code]
+        if not p.initial_qty:
+            trade = self.journal.open_trades.get((market, code))
+            if trade and trade["qty"] - trade["sold"] == p.qty:
+                p.initial_qty, p.realized_net = trade["qty"], trade["pnl"]
+            else:
+                p.initial_qty, p.review_scope = p.qty, "관리 기록이 있는 잔량 기준"
         name, entry, tp1_done = p.name, p.entry, p.tp1_done
         pnl = sleeve.record_exit(code, ex.fill.qty, ex.fill.net, stopped=(ex.kind == "STOP" and ex.fill.price < entry))
         self.ledger.record(ex.fill, name, label, pnl)
@@ -1049,7 +1181,7 @@ class Bot:
             title = ("💰 수익 확정 (따라 올린 손절가)" if tp1_done else "💰 수익 확정") if pnl > 0 and mv > 0.002 else \
                 "⚪ 본전 정리" if mv >= -0.002 else "🔴 손절"
         else:
-            title = {"TP1": "🟡 1차 익절 (절반 매도)", "TP2": "💰 2차 익절"}.get(ex.kind) or \
+            title = {"TP1": "💰 순익 목표 익절" if p.net_target else "🟡 1차 익절 (절반 매도)", "TP2": "💰 2차 익절"}.get(ex.kind) or \
                 ("💰 정리 (수익)" if pnl > 0 else "⚪ 정리" if pnl > -abs(entry * ex.fill.qty) * 0.002 else "🔴 정리 (손실)")
         closed = code not in sleeve.positions
         cur = ex.fill.currency
@@ -1065,10 +1197,25 @@ class Bot:
             pass
         if label and ex.kind == "EXIT":
             msg += f"\n📝 {label}"
+        p.realized_net += pnl
+        review = None
+        if closed and p.initial_qty:
+            invested = (p.cost_basis or entry) * p.initial_qty
+            net = p.realized_net
+            opened = parse_stamp(p.opened)
+            minutes = int((now_kst() - opened).total_seconds() / 60) if opened else None
+            review = {"symbol": code, "reason": p.reason[:140], "exit": label, "hold_min": minutes,
+                      "net_return": round(net / invested, 5), "net_pnl": round(net, 2),
+                      "target": p.net_target}
+            if p.review_scope:
+                review["scope"] = p.review_scope
+            msg += (f"\n거래 복기 · {p.initial_qty}주 · {minutes}분 보유 {p.review_scope}"
+                    f"\n근거 {p.reason[:140]} · 청산 {label}"
+                    f"\n매매비용 차감 순손익 {money(cur, net, True)} ({net / invested:+.2%})")
         self.notify.send(msg)
         self.journal.write({"type": "exit", "market": market, "symbol": code, "name": name, "kind": ex.kind,
                             "title": title, "qty": ex.fill.qty, "price": ex.fill.price, "pnl": pnl, "move": mv,
-                            "label": label, "closed": closed})
+                            "label": label, "closed": closed, "review": review})
         g = self.cfg.guard
         if ex.kind == "STOP" and pnl < 0:
             sleeve.loss_streak += 1
@@ -1083,6 +1230,9 @@ class Bot:
         if code not in sleeve.positions and (pnl > 0 or ex.kind in ("TP1", "TP2")) and not sleeve.halted:
             self.next_cycle[market] = now_kst()              # 단타: 익절로 끝나면 바로 다음 종목 발굴
             self.notify.send(f"🔁 [{MK_NAME[market]}] {name} 익절로 정리 → 다음 확인 때 바로 새 종목 찾기", push=False)
+        if hasattr(self.broker, "confirm_fill_recorded"):
+            self._save()
+            self.broker.confirm_fill_recorded(ex.fill)
         return pnl
 
     def _handle_exits(self, market: str, code: str, exits: List[Exit]) -> bool:
@@ -1136,12 +1286,15 @@ class Bot:
         if not p:
             return False
         price = self.prices(market).get(code, 0)
+        if code in getattr(self.broker, "pending", {}):
+            return False
         if p.orders:                                        # 그사이 서버에서 체결된 게 있으면 먼저 반영
             try:
                 exits, _ = self.broker.poll_exits(p, price, self.cfg.sleeve(market))
                 self._handle_exits(market, code, exits)
-            except Exception:
-                pass
+            except Exception as e:
+                self.notify.send(f"체결 확인 대기 {code} · {e}", push=False)
+                return False
         p = sleeve.positions.get(code)
         if not p:
             return True
@@ -1163,11 +1316,12 @@ class Bot:
             if qty <= 0:
                 del sleeve.positions[code]
             else:
-                self.notify.send(f"⚠️ {p.name}({code}) 매도 미완료 → 남은 물량 다시 보호하고 다음 확인 때 재시도")
-                self.reprotect(market, code)
+                if code not in getattr(self.broker, "pending", {}):
+                    self.notify.send(f"⚠️ {p.name}({code}) 매도 미완료 → 남은 물량 다시 보호하고 다음 확인 때 재시도")
+                    self.reprotect(market, code)
         self._save()
         self.write_balance()
-        return fill is not None
+        return fill is not None and code not in sleeve.positions
 
     def adjust(self, market: str, code: str, req: dict, why: str) -> str:
         p = self.sleeve(market).positions.get(code)
@@ -1191,6 +1345,8 @@ class Bot:
             return "보유 안 함"
         if p.mode == "KEEP":
             return "원래 보유 종목(KEEP)은 이미 당일 정리 안 함"
+        if p.net_target or code == "114800":
+            return "순익 단타는 당일 청산"
         if not closing:
             return "다음 날로 넘길지는 마감 판단 때만"
         return self._carry(market, code, f"AI 판단: {why}")
@@ -1198,6 +1354,8 @@ class Bot:
     def _carry(self, market: str, code: str, why: str) -> str:
         """오늘 안 팔고 다음 날로 (손절·익절 주문은 그대로 서버에, 최대 N 거래일)."""
         p = self.sleeve(market).positions.get(code)
+        if p and p.net_target:
+            return "순익 단타는 당일 청산"
         if not p or p.mode != "DAY":
             return "이미 다음 날로 넘김" if p else "보유 안 함"
         p.mode = "SWING"
@@ -1218,6 +1376,8 @@ class Bot:
         prices = self.prices(market)
         with self.lock:
             for code, p in list(sleeve.positions.items()):
+                if code in getattr(self.broker, "pending", {}):
+                    continue
                 price = prices.get(code, 0)
                 if p.guard in ("server", "paper"):
                     exits, again = self.broker.poll_exits(p, price, scfg)
@@ -1232,6 +1392,9 @@ class Bot:
                         if self.broker.protect(p, scfg.stop_limit_slip, 1):
                             self.notify.send(f"✅ {p.name}({code}) 서버 조건주문 등록 성공 → 토스가 손절·익절 처리")
                 p = sleeve.positions.get(code)
+                if p and p.net_target and now >= datetime.fromisoformat(p.opened) + timedelta(minutes=15):
+                    self.exit_position(market, code, "단타 15분 시간 청산")
+                    continue
                 if p and p.tp1_done and self.cfg.guard.trail and price > 0:
                     try:
                         self._trail(market, code, p, price, now)
@@ -1278,7 +1441,10 @@ class Bot:
         if not kind:
             return
         try:
-            fill = self._sell(market, code, qty, price)
+            if p.net_target and kind in ("TP1", "TP2"):
+                fill = self.broker.sell(code, qty, limit=p.tp1)
+            else:
+                fill = self._sell(market, code, qty, price)
         except Exception as e:
             self.notify.send(f"⚠️ 매도 주문 실패 {p.name}({code}): {e} → 다음 확인 때 다시 시도")
             return
@@ -1342,7 +1508,7 @@ class Bot:
             if not (p.mode == "DAY" or (swing_too and p.mode == "SWING")):
                 continue
             price = prices.get(code) or 0
-            if price and price < p.entry * 1.002 and p.mode == "DAY":
+            if price and price < p.entry * 1.002 and p.mode == "DAY" and not p.net_target and code != "114800":
                 self._carry(market, code, "마감 전 손실 중 → 손해 보고 팔지 않음 (손절가에 닿으면 그때 정리)")
             else:
                 self.exit_position(market, code, "당일 정리 (수익 확정)")
@@ -1466,7 +1632,7 @@ class Bot:
         sl, e = self.sleeve(mk), self.cfg.ext
         if sl.day != s.day:
             self._new_day(mk, s, {"pre": "프리마켓부터 · ", "day": "데이마켓부터 · "}.get(kind, ""))
-        if self._once(f"{mk}-{s.day}-{kind}-start"):
+        if self._once(f"{mk}-{s.day}-{kind}-start") and not self.cfg.sleeve(mk).net_target:
             start, end, exit_at = self._ext_bounds(mk, kind, s)
             self.notify.send(f"🌙 [{MK_NAME[mk]} {EXT_NAME[kind]}] 시작 · 진입 {start:%H:%M}~{end:%H:%M} · 한 번에 1종목, 소액"
                              + (f" · {exit_at:%H:%M} 전량 정리" if exit_at else " · 산 종목은 정규장까지 이어서 관리"),
@@ -1484,6 +1650,8 @@ class Bot:
                 and now >= s.open - timedelta(minutes=self.cfg.claude.brief_before_open_min) \
                 and self.state.brief.get(mk, {}).get("day") != s.day and self._once(f"{mk}-{s.day}-brief"):
             self.start_brief(mk, s)                            # 정규장 20분 전 브리핑은 프리마켓 중에도 그대로
+            return
+        if self.cfg.sleeve(mk).net_target:
             return
         if kind == "after" and now >= self._exit_retry.get(mk, now):   # 정규장에서 못 판 당일 종목
             left = [c for c, p in sl.positions.items() if p.mode == "DAY" and not p.session]
@@ -1559,7 +1727,7 @@ class Bot:
             else:
                 lines.append(f"{MK_NAME[mk]}: 24시간 안에 장 없음 (휴장) · {held}")
         if self.agent is not None and getattr(self.agent, "cooldown_until", None) and self.agent.cooling(now):
-            lines.append(f"Claude 사용 한도로 {self.agent.cooldown_until:%H:%M}까지 판단 쉼")
+            lines.append(f"주 판단 AI 사용 한도로 {self.agent.cooldown_until:%H:%M}까지 판단 쉼")
         return "\n".join(lines)
 
     def summary(self, market: str) -> None:
@@ -1615,7 +1783,8 @@ class Bot:
           3) 토스 서버에 손절·익절 주문이 살아 있는지 확인 → 없거나 수량이 안 맞으면 다시 등록
           4) 봇이 산 게 아닌 보유 종목은 알려만 줌 (--adopt 면 봇이 손절·익절 걸고 관리)
         반환: 시작 보고 문구."""
-        report = []
+        pending = getattr(self.broker, "pending", {})
+        report = [f"⚠️ 미확정 주문 있음 · 신규 매수 중단 · 토스 계좌 대조 필요 {pending}"] if pending else []
         for mk in self.cfg.markets:
             sleeve, scfg = self.sleeve(mk), self.cfg.sleeve(mk)
             cur = currency_of(mk)
@@ -1632,6 +1801,8 @@ class Bot:
             prices = self.prices(mk)
             lines = []
             for code, p in list(sleeve.positions.items()):
+                if code in pending:
+                    continue
                 name, again = p.name, False
                 if p.orders:                                    # 1) 꺼져 있던 동안 체결
                     try:
@@ -1642,8 +1813,12 @@ class Bot:
                         again = self._handle_exits(mk, code, exits) or again
                     except Exception as e:
                         lines.append(f"  · {name}: 체결 확인 실패 ({e})")
+                        continue
                 p = sleeve.positions.get(code)
                 if not p:
+                    continue
+                if any(g.get("triggered") and g["triggered"] not in p.seen for g in p.orders):
+                    lines.append(f"  · {name}: 발동된 주문 체결 확정 대기")
                     continue
                 have = int(held.get(code, {}).get("qty", 0))     # 2) 실제 보유와 비교
                 if have <= 0:
@@ -1659,7 +1834,6 @@ class Bot:
                     alive = [g for g in p.orders if g["id"] in live]
                     if len(alive) != len(p.orders) or sum(g["qty"] for g in alive) != p.qty:
                         again = True
-                    p.orders = alive
                     known = {g["id"] for g in alive}
                     for o in by_sym.get(code, []):              # 기록 직전에 꺼져서 남은 봇 주문 → 정리
                         if o["id"] not in known and o["sell"] and any(
@@ -1677,7 +1851,7 @@ class Bot:
                 if code in sleeve.positions or h.get("qty", 0) < 1:
                     continue
                 theirs = [o for o in by_sym.get(code, []) if o["sell"]]
-                if adopt and not theirs:
+                if adopt and not theirs and code not in pending:
                     lines.append(self.adopt(mk, code, h))
                     continue
                 nm = h.get("name") or self.name(code)
@@ -1730,12 +1904,12 @@ class Bot:
             return
         for code, p in list(sleeve.positions.items()):
             have = int(held.get(code, {}).get("qty", 0))
-            if have >= p.qty:
+            if have >= p.qty or code in getattr(self.broker, "pending", {}):
                 continue
             exits, _ = self.broker.poll_exits(p, self.prices(market).get(code, 0), self.cfg.sleeve(market))
             self._handle_exits(market, code, exits)              # 서버 손절·익절 체결분 먼저 반영
             p = sleeve.positions.get(code)
-            if not p or have >= p.qty:
+            if not p or have >= p.qty or any(g.get("triggered") and g["triggered"] not in p.seen for g in p.orders):
                 continue
             if have <= 0:
                 self.broker.unprotect(p)
@@ -1749,13 +1923,13 @@ class Bot:
 
     def run_forever(self, sleep=_time.sleep, adopt: bool = False) -> None:
         resumed = self.state_path.exists()
-        cd = parse_stamp(self.state.claude_cooldown_until)
+        cd = parse_stamp(self.state.codex_cooldown_until if self.cfg.codex.primary else self.state.claude_cooldown_until)
         if self.agent and cd and cd > now_kst():
             self.agent.cooldown_until = cd
         mode = "⚠️ 실거래 (토스증권 실제 계좌)" if self.broker.real else "🧪 모의투자 (가짜돈, 실제 주문 없음)"
         lines = [f"🤖 주식 봇 시작 · {mode}", f"시세: {self.m.name}",
                  f"판단: {self.agent.status if self.agent else '없음'}",
-                 "전략: " + ("⚡ 초단타 (동시 8종목·종목당 손실 0.6%·전체 3% 이내·1R 절반 익절·2R)" if self.cfg.strategy == "scalp"
+                 "전략: " + ("⚡ 초단타 (미장 한 종목, 달러 운용금의 최대 10%, 비용 차감 후 목표 +2% 전량)" if self.cfg.strategy == "scalp"
                             else "🏃 이익 길게 (동시 4종목·1/3 익절·3R)") + " — 초단타 끄기: --runner"]
         for mk in self.cfg.markets:
             s = self.clock.session(mk)
@@ -1784,5 +1958,6 @@ class Bot:
             if last and now - last >= timedelta(minutes=30):            # 30분 동안 조용하면 상태 한 줄
                 self.notify.send(self.status_line(now), push=False)
             holding = any(self.sleeve(mk).positions for mk in self.cfg.markets)
-            sleep(10 if holding or self._busy() else 30)
+            watching = any(self.plans.values()) or holding or self._busy()
+            sleep(3 if self.cfg.codex.primary and watching else 10 if watching else 30)
 

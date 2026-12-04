@@ -223,3 +223,18 @@ def test_codex_is_pointed_at_what_claude_did_not_check(setup):
     p = council.review_prompt("KR", "장중", {}, "규칙", "s", [BUY], 150,
                               [("candles", {"symbol": "900001", "interval": "5m"})])
     assert "두 번째 눈" in p and "Claude 가 안 본 것" in p and "900001: candles(5m)" in p
+
+
+@pytest.mark.parametrize("approved", [True, False])
+def test_codex_proposes_and_claude_reviews_scalp_entries(setup, monkeypatch, approved):
+    _, council, *_ = setup
+    council.codex.cfg.primary = True
+    monkeypatch.setenv("FAKE_CODEX_ANSWER", json.dumps({"actions": [BUY], "plans": [
+        dict(BUY, symbol="900003", trigger=23000)]}))
+    monkeypatch.setenv("FAKE_CLAUDE_ANSWER", json.dumps({"reviews": [
+        {"symbol": BUY["symbol"], "action": "BUY", "approve": approved}]}))
+    result = council.cycle("KR", "장중", {}, "규칙")
+    assert [part.who for part in result.parts] == ["codex", "claude"]
+    assert bool(result.data["actions"]) == approved
+    assert result.data["plans"] == []
+    assert "Claude" in result.notes[0]

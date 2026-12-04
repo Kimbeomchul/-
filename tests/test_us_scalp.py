@@ -1,0 +1,172 @@
+from datetime import datetime, timedelta
+
+import pytest
+
+from kstock_bot.broker import PaperBroker
+from kstock_bot.config import Config, apply_scalp
+from kstock_bot.demo import VirtualClock, make_demo_bot
+from kstock_bot.journal import Journal
+from kstock_bot.models import Candle, Position
+from kstock_bot.risk import BotState, Quote, SleeveState, plan_buy
+
+
+def config():
+    cfg = apply_scalp(Config())
+    cfg.markets = ("US",)
+    return cfg
+
+
+def quote():
+    return Quote(10, prev_close=9.9, spread_pct=0.001, market_cap=5e9, dollar_volume=25e6)
+
+
+BUY = {"symbol": "DMOA", "limit": 10, "stop": 9.80}
+
+
+@pytest.mark.parametrize("budget", [500, 2000, 4000])
+def test_ratio_limits_and_round_trip_costs(budget):
+    cfg = config()
+    plan = plan_buy(BUY, quote(), SleeveState("US"), cfg.us, cfg.us_filter, budget, budget, {}, 0.001)
+    assert plan.ok, plan.reason
+    cost = plan.qty * plan.limit * 1.001
+    assert 0 < cost <= budget * 0.10
+    assert 0 < plan.risk_amount <= budget * 0.0025
+    assert plan.tp1_qty == plan.qty
+    sale = plan.qty * plan.tp1
+    proceeds = sale - round(sale * (0.001 + cfg.us.sell_levy), 2)
+    assert proceeds >= cost * 1.02
+
+
+def test_existing_managed_exposure_reduces_capacity():
+    cfg = config()
+    sleeve = SleeveState("US")
+    sleeve.positions["AAPL"] = Position("AAPL", "Apple", 195, 2, 195, 200, 201, "", mode="KEEP", market="US")
+    plan = plan_buy(BUY, quote(), sleeve, cfg.us, cfg.us_filter, 2000, 1610, {}, 0.001)
+    assert not plan.ok
+
+
+@pytest.mark.parametrize("timed_exit", [False, True])
+def test_full_trade_reprices_from_fill_and_reviews_after_restart(tmp_path, monkeypatch, timed_exit):
+    at = datetime(2026, 12, 3, 23, 50)
+    clock = VirtualClock(at)
+    with clock:
+        cfg = config()
+        bot = make_demo_bot(tmp_path, clock, at.date(), cfg)
+        bot.broker = PaperBroker(bot.m, tmp_path / "usd", 0, 2000, sleep=clock.sleep)
+        px = [9.94]
+        monkeypatch.setattr(bot, "quote_facts", lambda symbol: quote())
+        monkeypatch.setattr(bot, "regime", lambda *args: ("ok", ""))
+        monkeypatch.setattr(bot.m, "last_price", lambda symbol: px[0])
+        monkeypatch.setattr(bot.m, "last_prices", lambda symbols: {s: px[0] for s in symbols})
+        monkeypatch.setattr(bot.m, "minutes", lambda *args: [])
+        book = {"bid": 9.93, "ask": 9.94, "asks": [(9.94, 1)]}
+        monkeypatch.setattr(bot.m, "orderbook", lambda symbol: book)
+        plan = bot.plan_buy(BUY)
+        assert plan.ok, plan.reason
+        assert "잔량" in bot.enter(plan, "돌파")
+        assert bot.broker.cash("US") == 2000
+        book["asks"] = [(9.94, 1000)]
+        bot.enter(plan, "돌파")
+        pos = bot.sleeve("US").positions["DMOA"]
+        assert pos.entry < plan.limit and pos.tp1 < plan.tp1
+        assert pos.orders == [{"id": "paper", "qty": pos.qty, "tp": "tp1"}]
+        bot.state = BotState.load(bot.state_path)
+        pos = bot.sleeve("US").positions["DMOA"]
+        assert pos.net_target == 0.02 and pos.initial_qty == pos.qty
+        paid = pos.cost_basis * pos.qty
+        if timed_exit:
+            px[0] = pos.entry * 0.999
+            clock.t += timedelta(minutes=15)
+        else:
+            px[0] = pos.tp1
+            clock.t += timedelta(seconds=4)
+        bot.monitor("US")
+        assert "DMOA" not in bot.sleeve("US").positions
+        review = Journal(tmp_path).recent["US"][-1]
+        pnl = bot.broker.cash("US") - 2000
+        assert review["net_pnl"] == pytest.approx(pnl, abs=0.005)
+        assert review["net_return"] == pytest.approx(pnl / paid, abs=0.000005)
+        if timed_exit:
+            assert pnl < 0 and "15분" in review["exit"]
+        else:
+            assert pnl >= paid * 0.02
+
+
+def test_inverse_breakdown_is_symbol_specific_and_paper_only(tmp_path, monkeypatch):
+    now = datetime(2026, 12, 3, 10, 0)
+    clock = VirtualClock(now)
+    with clock:
+        bot = make_demo_bot(tmp_path, clock, now.date(), apply_scalp(Config()))
+        bars = []
+        for i in range(15):
+            base = [110, 105, 100][i // 5]
+            bars.append(Candle(now - timedelta(minutes=15-i), base, base+1, base-1, base, 100))
+        monkeypatch.setattr(bot, "regime", lambda *args: ("bad", "급락"))
+        monkeypatch.setattr(bot.m, "minutes", lambda *args: bars)
+        monkeypatch.setattr(bot.m, "last_price", lambda s: 100)
+        assert bot.entry_window("KR", now, "114800")[0]
+        assert not bot.entry_window("KR", now, "005930")[0]
+        monkeypatch.setattr(bot.m, "last_price", lambda s: 106)
+        assert not bot.entry_window("KR", now, "114800")[0]
+        bot.broker.real = True
+        assert not bot.entry_window("KR", now, "114800")[0]
+
+
+def test_expired_plan_or_lost_breakout_cannot_submit(tmp_path, monkeypatch):
+    clock = VirtualClock(datetime(2026, 12, 3, 23, 50))
+    with clock:
+        cfg = config()
+        bot = make_demo_bot(tmp_path, clock, clock.t.date(), cfg)
+        monkeypatch.setattr(bot.m, "orderbook", lambda sym: {"bid": 9.98, "ask": 10, "asks": [(10, 100)]})
+        plan = plan_buy(BUY, quote(), SleeveState("US"), cfg.us, cfg.us_filter, 2000, 2000, {}, 0.001)
+        plan.trigger = 9.99
+        assert "돌파" in bot.enter(plan, "돌파")
+        plan.trigger, plan.expires = 9.97, clock.t
+        assert "만료" in bot.enter(plan, "돌파")
+        assert not bot.broker.holdings()
+
+
+def test_missing_commission_blocks_new_live_entry(tmp_path, monkeypatch):
+    clock = VirtualClock(datetime(2026, 12, 3, 23, 50))
+    with clock:
+        bot = make_demo_bot(tmp_path, clock, clock.t.date(), config())
+        bot.broker.real = True
+        monkeypatch.setattr(bot, "quote_facts", lambda s: quote())
+        monkeypatch.setattr(bot, "regime", lambda *args: ("ok", ""))
+        monkeypatch.setattr(bot.broker, "fee_rates", lambda: {})
+        assert "수수료율" in bot.plan_buy(BUY).reason
+
+
+def test_telegram_round_trip_survives_restart(tmp_path, monkeypatch):
+    import sqlite3
+    from kstock_bot import notify
+
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "test")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "test")
+    monkeypatch.setattr(notify.threading.Thread, "start", lambda self: None)
+    first = notify.Notifier(tmp_path)
+    first.send("거래 복기 · 비용 차감 순손익 +2.0%")
+    first.send("분봉 확인", push=False)
+    resumed = notify.Notifier(tmp_path)
+    delivered = []
+    monkeypatch.setattr(resumed, "_telegram", delivered.append)
+
+    def stop_when_idle(timeout):
+        raise StopIteration()
+
+    monkeypatch.setattr(resumed.wake, "wait", stop_when_idle)
+    with pytest.raises(StopIteration):
+        resumed._deliver()
+    assert delivered == ["거래 복기 · 비용 차감 순손익 +2.0%"]
+    with sqlite3.connect(resumed.outbox) as db:
+        assert db.execute("SELECT count(*) FROM messages").fetchone()[0] == 0
+
+
+def test_two_runs_cannot_share_order_state(tmp_path):
+    from kstock_bot.__main__ import _run_lock
+
+    with _run_lock(tmp_path):
+        with pytest.raises(SystemExit), _run_lock(tmp_path):
+            pytest.fail("a second process could write the same trading state")
+    with _run_lock(tmp_path):
+        assert (tmp_path / "run.lock").is_file()

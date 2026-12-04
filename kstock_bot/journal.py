@@ -7,7 +7,7 @@
 """
 import json
 import zipfile
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import asdict
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -21,11 +21,37 @@ FILE = "매매일지.jsonl"
 class Journal:
     def __init__(self, home: Path):
         self.path = home / FILE
+        self.recent = defaultdict(lambda: deque(maxlen=12))
+        self.open_trades = {}
+        if self.path.exists():
+            with self.path.open(encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        self._remember(json.loads(line))
+                    except ValueError:
+                        continue
+
+    def _remember(self, record):
+        if not isinstance(record, dict) or not record.get("market") or not record.get("symbol"):
+            return
+        key = (record["market"], record["symbol"])
+        if record.get("type") == "entry" and isinstance(record.get("qty"), int):
+            self.open_trades[key] = {"qty": record["qty"], "sold": 0, "pnl": 0.0}
+        elif record.get("type") == "exit":
+            if record.get("closed"):
+                self.open_trades.pop(key, None)
+                if record.get("review"):
+                    self.recent[key[0]].append(record["review"])
+            elif key in self.open_trades:
+                trade = self.open_trades[key]
+                trade["sold"] += record.get("qty") or 0
+                trade["pnl"] += record.get("pnl") or 0.0
 
     def write(self, rec: dict) -> None:
         rec = dict(rec, time=now_kst().isoformat(timespec="seconds"))
         with self.path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
+        self._remember(rec)
 
 
 def load(path: Path) -> List[dict]:

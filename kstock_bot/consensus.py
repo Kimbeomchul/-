@@ -130,7 +130,7 @@ def split_for_review(actions) -> Tuple[List[dict], List[dict]]:
     return need, direct
 
 
-def apply_review(proposals: List[dict], reviews) -> Tuple[List[dict], List[str]]:
+def apply_review(proposals: List[dict], reviews, proposer="Claude", reviewer="Codex") -> Tuple[List[dict], List[str]]:
     """Codex 심사 결과 반영. 승인된 매수는 Codex 가 고친 숫자와 보수적으로 합침 (손절 높은 쪽, 지정가·익절 낮은 쪽)."""
     by = {}
     for r in reviews or []:
@@ -143,16 +143,16 @@ def apply_review(proposals: List[dict], reviews) -> Tuple[List[dict], List[str]]
         why = str((r or {}).get("reason", ""))[:150]
         ok = bool(r) and str(r.get("approve")).lower() in ("true", "1", "yes", "승인")
         if not ok:
-            notes.append(f"{act} {sym}: Codex {'거절' if r else '심사 답 없음'} → 보류" + (f" ({why})" if why else ""))
+            notes.append(f"{act} {sym}: {reviewer} {'거절' if r else '심사 답 없음'} → 보류" + (f" ({why})" if why else ""))
             continue
         if act in ("BUY", "PLAN"):
             m = merge_buy(a, dict(a, **{k: r[k] for k in ("limit", "stop", "tp1", "tp2", "risk") if r.get(k)}))
-            m["reason"] = f"Claude: {str(a.get('reason', ''))[:150]} / Codex 승인: {why}"
+            m["reason"] = f"{proposer}: {str(a.get('reason', ''))[:150]} / {reviewer} 승인: {why}"
             if act == "PLAN":
                 m.update(action="PLAN", trigger=_hi(a.get("trigger"), r.get("trigger")) or a.get("trigger"),
                          valid_min=a.get("valid_min"))
             out.append(m)
         else:
-            out.append(dict(a, reason=f"{a.get('reason', '')} / Codex 승인: {why}"))
-        notes.append(f"{act} {sym}: Codex 승인 ✅" + (f" ({why})" if why else ""))
+            out.append(dict(a, reason=f"{a.get('reason', '')} / {reviewer} 승인: {why}"))
+        notes.append(f"{act} {sym}: {reviewer} 승인 ✅" + (f" ({why})" if why else ""))
     return out, notes

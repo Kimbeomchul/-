@@ -14,6 +14,7 @@ import time
 import urllib.parse
 import uuid
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from .brackets import Exit, legs, stop_limit
@@ -27,9 +28,10 @@ BASE = "https://openapi.tossinvest.com"
 
 
 class TossError(RuntimeError):
-    def __init__(self, msg: str, code: str = ""):
+    def __init__(self, msg: str, code: str = "", status: int = 0):
         super().__init__(msg)
         self.code = code
+        self.status = status
 
 
 class TossClient:
@@ -81,20 +83,20 @@ class TossClient:
             headers["Content-Type"] = "application/json"
         try:
             try:
-                raw = request(url, method=method, headers=headers, data=data)
+                raw = request(url, method=method, headers=headers, data=data, retries=3 if method == "GET" else 1)
             except HttpError as e:
                 if e.status != 401:
                     raise
                 self._token = None                  # 토큰 만료/무효 → 한 번 재발급 후 재시도
                 headers["Authorization"] = f"Bearer {self.token()}"
-                raw = request(url, method=method, headers=headers, data=data)
+                raw = request(url, method=method, headers=headers, data=data, retries=3 if method == "GET" else 1)
         except HttpError as e:
             try:
                 err = json.loads(e.body).get("error", {})
             except (ValueError, AttributeError):
-                raise TossError(str(e), str(e.status)) from None
+                raise TossError(str(e), str(e.status), e.status) from None
             raise TossError(f"{err.get('code')}: {err.get('message')} {err.get('data') or ''}",
-                            err.get("code") or str(e.status)) from None
+                            err.get("code") or str(e.status), e.status) from None
         d = json.loads(raw) if raw else {}
         return d.get("result", d) if isinstance(d, dict) else d
 
@@ -368,7 +370,8 @@ class TossMarket:
 
 
 # ---------------------------------------------------------------- 실주문
-TERMINAL = {"FILLED", "CANCELED", "REJECTED", "CANCEL_REJECTED", "REPLACE_REJECTED", "REPLACED"}
+REJECTED_HTTP = (400, 401, 403, 404, 422, 429)
+TERMINAL = {"FILLED", "CANCELED", "REJECTED"}
 OPEN = {"PENDING", "PARTIAL_FILLED", "PENDING_REPLACE", "PENDING_CANCEL"}
 
 
@@ -381,10 +384,18 @@ class TossBroker:
     """
     real = True
 
-    def __init__(self, client: TossClient, market: TossMarket, sleep=time.sleep):
+    def __init__(self, client: TossClient, market: TossMarket, sleep=time.sleep, order_file: Path = None):
         self.c, self.m = client, market
         self.sleep = sleep
         self._fees = None
+        self.order_file = order_file
+        self.pending = json.loads(order_file.read_text(encoding="utf-8")) if order_file and order_file.exists() else {}
+
+    def _save_pending(self):
+        if self.order_file:
+            tmp = self.order_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.pending), encoding="utf-8")
+            tmp.replace(self.order_file)
 
     # ---- 계좌
     def cash(self, market: str = "KR") -> float:
@@ -430,22 +441,50 @@ class TossBroker:
     def cancel_conditional(self, cid: str) -> None:
         try:
             self.c.call("DELETE", f"/api/v1/conditional-orders/{cid}", account=True, group="CONDITIONAL_ORDER", per_sec=4)
-        except TossError:
-            pass
+        except TossError as e:
+            if e.status != 404 and e.code not in ("404", "conditional-order-not-found"):
+                raise
 
     def fee_rates(self) -> Dict[str, float]:
         if self._fees is None:
             try:
                 rows = self.c.call("GET", "/api/v1/commissions", account=True, group="ORDER_INFO", per_sec=2)
-                self._fees = {r["marketCountry"]: num(r["commissionRate"]) for r in rows}
+                self._fees = {r["marketCountry"]: float(r["commissionRate"]) for r in rows
+                              if r.get("commissionRate") is not None}
             except Exception:
-                self._fees = {}
+                return {}
         return self._fees
 
     # ---- 일반 주문
-    def _order(self, body: dict) -> str:
-        body["clientOrderId"] = "kb-" + uuid.uuid4().hex[:24]
-        return self.c.call("POST", "/api/v1/orders", body=body, account=True, group="ORDER", per_sec=5)["orderId"]
+    def _execute(self, body: dict, wait_sec: int) -> Optional[Fill]:
+        symbol = body["symbol"]
+        if symbol in self.pending:
+            raise TossError(f"{symbol} 이전 주문 확인 필요 ({self.pending[symbol]})")
+        self.pending[symbol] = body["clientOrderId"] = "kb-" + uuid.uuid4().hex[:24]
+        self._save_pending()
+        try:
+            oid = self.c.call("POST", "/api/v1/orders", body=body, account=True, group="ORDER", per_sec=5)["orderId"]
+        except TossError as e:
+            if e.status in REJECTED_HTTP:
+                del self.pending[symbol]
+                self._save_pending()
+            raise
+        self.pending[symbol] = oid
+        self._save_pending()
+        d = self._finish(oid, wait_sec)
+        if d["status"] not in TERMINAL:
+            raise TossError(f"{symbol} 주문 {oid} 미확정 ({d['status']}). 잔량 중복 주문 중단")
+        fill = self._fill(d, body["side"])
+        if fill and self.order_file:
+            return fill
+        del self.pending[symbol]
+        self._save_pending()
+        return fill
+
+    def confirm_fill_recorded(self, fill: Fill):
+        if self.pending.get(fill.code) == fill.order_id:
+            del self.pending[fill.code]
+            self._save_pending()
 
     def _detail(self, order_id: str) -> dict:
         return self.c.call("GET", f"/api/v1/orders/{order_id}", account=True, group="ORDER_HISTORY", per_sec=4)
@@ -481,30 +520,28 @@ class TossBroker:
         d = self._wait(oid, wait_sec)
         if d["status"] in ("PENDING", "PARTIAL_FILLED"):
             self._cancel(oid)
-            self.sleep(1)
-            d = self._detail(oid)
+        if d["status"] not in TERMINAL:
+            d = self._wait(oid, 5)
         return d
 
     def buy(self, code: str, qty: int, limit_price: float, wait_sec: int = 30) -> Optional[Fill]:
         mk = market_of(code)
-        oid = self._order({"symbol": code, "side": "BUY", "orderType": "LIMIT",
-                           "quantity": str(int(qty)), "price": px_str(mk, limit_price)})
-        return self._fill(self._finish(oid, wait_sec), "BUY")
+        return self._execute({"symbol": code, "side": "BUY", "orderType": "LIMIT",
+                              "quantity": str(int(qty)), "price": px_str(mk, limit_price)}, wait_sec)
 
     def sell(self, code: str, qty: int, wait_sec: int = 30, limit: float = None) -> Optional[Fill]:
         """limit 을 주면 지정가 (정규장 밖은 시장가가 안 됨), 없으면 시장가."""
+        body = {"symbol": code, "side": "SELL", "orderType": "MARKET", "quantity": str(int(qty))}
         if limit:
-            mk = market_of(code)
-            oid = self._order({"symbol": code, "side": "SELL", "orderType": "LIMIT", "quantity": str(int(qty)),
-                               "price": px_str(mk, limit)})
-        else:
-            oid = self._order({"symbol": code, "side": "SELL", "orderType": "MARKET", "quantity": str(int(qty))})
-        return self._fill(self._finish(oid, wait_sec), "SELL")
+            body.update(orderType="LIMIT", price=px_str(market_of(code), limit))
+        return self._execute(body, wait_sec)
 
     # ---- 서버 조건주문 (자동 손절·익절)
     def protect(self, pos: Position, slip: float, expire_days: int = 1) -> bool:
         """현재 보유 수량에 맞춰 OCO 를 건다. 실패하면 False (→ 봇이 직접 감시)."""
         mk = pos.market
+        if pos.code in self.pending:
+            raise TossError(f"{pos.code} 일반 주문 확인 후 보호 수량 재계산 필요")
         exp = (now_kst().date() + timedelta(days=expire_days)).isoformat()
         sl = stop_limit(pos, slip)
         made = []
@@ -516,11 +553,19 @@ class TossBroker:
                                   "orderPrice": px_str(mk, leg["price"])},
                         "second": {"orderSide": "SELL", "triggerPrice": px_str(mk, pos.stop),
                                    "orderPrice": px_str(mk, sl)}}
+                self.pending[pos.code] = body["clientOrderId"]
+                self._save_pending()
                 r = self.c.call("POST", "/api/v1/conditional-orders", body=body, account=True,
                                 group="CONDITIONAL_ORDER", per_sec=4)
                 made.append({"id": r["conditionalOrderId"], "qty": int(leg["qty"]), "tp": leg["tp"]})
+                pos.orders = made
+                del self.pending[pos.code]
+                self._save_pending()
         except TossError as e:
-            pos.orders = made
+            if e.status not in REJECTED_HTTP:
+                raise
+            self.pending.pop(pos.code, None)
+            self._save_pending()
             self.unprotect(pos)
             pos.guard = "local"
             pos.reason = (pos.reason + f" | 조건주문 실패: {e}")[-300:]
@@ -529,9 +574,37 @@ class TossBroker:
         return True
 
     def unprotect(self, pos: Position) -> None:
-        for g in pos.orders:
-            self.cancel_conditional(g["id"])         # 이미 체결·만료된 것이면 실패해도 무시
-        pos.orders = []
+        if pos.code in self.pending:
+            raise TossError(f"{pos.code} 일반 주문 확인 필요")
+        for g in list(pos.orders):
+            if g.get("triggered") and g["triggered"] not in pos.seen:
+                raise TossError(f"{pos.code} 발동된 주문의 체결 확인 대기")
+            try:
+                co = self._co(g["id"])
+            except TossError as e:
+                if (e.status == 404 or e.code == "conditional-order-not-found") and not g.get("triggered"):
+                    pos.orders.remove(g)
+                    continue
+                raise
+            triggered = [(co.get(leg) or {}).get("triggeredOrderId") for leg in ("first", "second")]
+            if any(oid and oid not in pos.seen for oid in triggered):
+                raise TossError(f"{pos.code} 발동된 주문의 체결 확인 대기")
+            if co.get("status") in ("CANCELED", "CANCELLED", "COMPLETED", "EXPIRED"):
+                pos.orders.remove(g)
+                continue
+            self.cancel_conditional(g["id"])
+            try:
+                final = self._co(g["id"])
+            except TossError as e:
+                if e.status != 404 and e.code != "conditional-order-not-found":
+                    raise
+            else:
+                if any((final.get(leg) or {}).get("triggeredOrderId") not in (None, "", *pos.seen)
+                       for leg in ("first", "second")):
+                    raise TossError(f"{pos.code} 조건주문 취소 중 체결 확인 대기")
+                if final.get("status") not in ("CANCELED", "CANCELLED", "COMPLETED", "EXPIRED"):
+                    raise TossError(f"{pos.code} 조건주문 취소 확정 대기")
+            pos.orders.remove(g)
 
     def _co(self, cid: str) -> dict:
         return self.c.call("GET", f"/api/v1/conditional-orders/{cid}", account=True,
@@ -549,47 +622,67 @@ class TossBroker:
             try:
                 d = self._co(g["id"])
             except TossError as e:
-                if e.code in ("404", "conditional-order-not-found"):
+                if not (e.status == 404 or e.code == "conditional-order-not-found"):
+                    continue
+                if not g.get("triggered"):
                     pos.orders.remove(g)
                     need_reprotect = True
-                continue
+                    continue
+                d = {g["triggered_leg"]: {"triggeredOrderId": g["triggered"]}}
             done_group = False
+            pending_leg = False
             for leg_name, leg in (("tp", d.get("first") or {}), ("stop", d.get("second") or {})):
                 oid = leg.get("triggeredOrderId")
                 if not oid or oid in pos.seen:
                     continue
-                od = self._detail(oid)
+                g["triggered"], g["triggered_leg"] = oid, "second" if leg_name == "stop" else "first"
+                try:
+                    od = self._detail(oid)
+                except (TossError, OSError):
+                    pending_leg = True
+                    continue
                 kind = "STOP" if leg_name == "stop" else ("TP1" if g["tp"] == "tp1" else "TP2")
                 filled = int(num((od.get("execution") or {}).get("filledQuantity")))
-                if od["status"] in TERMINAL:
-                    pos.seen.append(oid)
-                    f = self._fill(od, "SELL")
-                    if f:
-                        out.append(Exit(kind, f))
-                    if filled < g["qty"]:
-                        need_reprotect = True        # 남은 물량이 보호 없이 남음
-                    done_group = True
-                    continue
                 age = (now_kst() - _ts(od["orderedAt"])).total_seconds() if od.get("orderedAt") else 0
-                stuck_stop = leg_name == "stop" and age > stale_stop_sec
-                stuck_tp = leg_name == "tp" and age > stale_tp_sec and price < num(od.get("price")) * 0.995
-                if not (stuck_stop or stuck_tp):
-                    continue
-                self._cancel(oid)
-                self.sleep(1)
-                od = self._detail(oid)
+                stuck_stop = g.get("stop_cancel") == oid
+                if od["status"] not in TERMINAL:
+                    stuck_stop = leg_name == "stop" and age > stale_stop_sec
+                    stuck_tp = leg_name == "tp" and age > stale_tp_sec and price < num(od.get("price")) * 0.995
+                    if not (stuck_stop or stuck_tp):
+                        pending_leg = True
+                        continue
+                    if stuck_stop:
+                        g["stop_cancel"] = oid
+                    if od["status"] in ("PENDING", "PARTIAL_FILLED"):
+                        self._cancel(oid)
+                    try:
+                        od = self._detail(oid)
+                    except (TossError, OSError):
+                        pending_leg = True
+                        continue
+                    if od["status"] not in TERMINAL:
+                        pending_leg = True
+                        continue
                 pos.seen.append(oid)
                 f = self._fill(od, "SELL")
                 if f:
                     out.append(Exit(kind, f))
                 rest = g["qty"] - (f.qty if f else 0)
                 if stuck_stop and rest > 0:          # 손절은 반드시 끝낸다 → 시장가
-                    mf = self.sell(pos.code, rest)
+                    try:
+                        mf = self.sell(pos.code, rest)
+                    except (OSError, TossError) as e:
+                        print(f"손절 잔량 {pos.code} {rest}주 주문 확인 필요: {e}", flush=True)
+                        mf = None
                     if mf:
                         out.append(Exit("STOP", mf))
+                    if not mf or mf.qty < rest:
+                        need_reprotect = True
                 elif rest > 0:
                     need_reprotect = True
                 done_group = True
+            if pending_leg:
+                continue
             if done_group or d.get("status") in ("COMPLETED", "EXPIRED"):
                 if g in pos.orders:
                     pos.orders.remove(g)

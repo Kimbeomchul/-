@@ -72,12 +72,12 @@ ANSWER = """## 답 형식 — JSON 객체 하나만 출력 (앞뒤 설명 금지
   {{"action": "ADJUST", "symbol": "보유 종목", "stop": 0, "tp2": 0, "reason": "손절가 올리기 / 2차 익절가 변경 (안 바꾸는 값은 빼기)"}}{swing}
  ],
  "plans": [
-  {{"symbol": "곧 살 자리가 올 종목", "trigger": {ex_limit}, "limit": {ex_limit}, "stop": {ex_stop}, "tp1": {ex_tp1}, "tp2": {ex_tp2}, "risk": "normal", "valid_min": 30, "reason": "이 가격을 거래량 실려 넘으면 산다 — 근거"}}
+  {{"symbol": "곧 살 자리가 올 종목", "trigger": {ex_limit}, "limit": {ex_limit}, "stop": {ex_stop}, "tp1": {ex_tp1}, "tp2": {ex_tp2}, "risk": "normal", "valid_min": {valid_min}, "reason": "이 가격을 거래량 실려 넘으면 산다 — 근거"}}
  ],
  "pass": [{{"symbol": "검토했지만 안 산 종목", "reason": "안 산 이유 한 줄"}}],
  "watch": ["다음 주기에 다시 볼 종목·조건 메모"]}}
 plans = 조건부 매수 계획 (최대 5개). 지금 당장 살 자리는 아니지만 곧 올 것 같은 종목 (돌파 직전, 눌림 후 재돌파 대기 등).
-봇이 1분마다 보다가 trigger 가격을 거래량 실려 넘는 순간 AI 확인 없이 바로 limit 지정가로 산다 (valid_min 분 동안 유효, 최대 60).
+봇이 trigger 가격을 거래량 실려 넘는지 확인한 뒤 AI 재호출 없이 limit 지정가로 산다 (최대 {max_valid}분).
 그러니 trigger·손절은 차트 근거(직전 고점·저점)로 정확히 적어라. 분봉 타점을 놓치지 않게 후보를 넓게 보고 plans 를 적극적으로 써라.
 살 게 없고 보유 종목도 그대로 두면 "actions": [] 로 답한다. 그래도 summary 와 pass(최대 5개)에 왜 안 샀는지는 꼭 적어라
 (사용자가 판단 사유를 실시간 로그로 읽는다). limit 은 현재가 이하~현재가 +{chase} 이내 지정가."""
@@ -97,6 +97,7 @@ CYCLE = """너는 내 주식 단타 매매를 맡은 트레이더다. 지금은 
 {snapshot}
 
 ## 진행 방법
+- recent_trade_reviews가 있으면 직전 거래들의 보유 시간, 비용 차감 수익률, 종료 사유를 참고한다. 반복된 진입 실패는 pass에 구체적으로 적는다.
 - 위 정보로 부족한 것만 도구로 확인한다. 도구는 많아야 12번 (전체 {timeout}초 안에 끝내야 함).
 - 신규 매수 후보는 candles(5m)로 추세·VWAP 위치·거래량을 본다.
   국장: 후보에 거래대금_억·거래량_20일평균대비·외인/기관 순매수(최근일·5일, 억 원)와 외인/기관 순매수 순위 태그가 이미 들어 있다.
@@ -451,7 +452,7 @@ class CodexAgent(CliAgent):
 
 
 class Council:
-    """봇이 상대하는 판단자. Claude 혼자, 또는 Claude + Codex 합의."""
+    """주 판단자의 매매안과 보조 심사자의 진입 승인을 연결한다."""
 
     def __init__(self, home: Path, cfg: ClaudeConfig, codex_cfg: CodexConfig = None, server=None,
                  enabled: bool = True, codex: bool = True, claude_exe: str = None, codex_exe: str = None,
@@ -463,23 +464,29 @@ class Council:
 
     # ---- 상태
     @property
+    def lead(self):
+        return self.codex if self.codex.cfg.primary else self.claude
+
+    @property
     def available(self) -> bool:
-        return self.claude.available
+        return self.lead.available
 
     @property
     def cooldown_until(self) -> Optional[datetime]:
-        return self.claude.cooldown_until
+        return self.lead.cooldown_until
 
     @cooldown_until.setter
     def cooldown_until(self, v) -> None:
-        self.claude.cooldown_until = v
+        self.lead.cooldown_until = v
 
     def cooling(self, now: datetime = None) -> bool:
-        return self.claude.cooling(now)
+        return self.lead.cooling(now)
 
     @property
     def label(self) -> str:
         """지금 누가 판단하는지 (로그 한 줄용)."""
+        if self.codex.cfg.primary:
+            return "Codex 주 판단 · Claude 주문안 검증"
         if self.codex.available and not self.codex.cooling():
             return "Claude(발굴) + Codex(승인)"
         return "Claude" + (" (Codex 한도로 쉬는 중)" if self.codex.available else "")
@@ -487,6 +494,10 @@ class Council:
     @property
     def status(self) -> str:
         c = self.cfg
+        if self.codex.cfg.primary:
+            if not self.codex.available:
+                return "Codex 사용 불가 · 신규 진입 중단"
+            return self.label if self.claude.available else "Claude 검증 사용 불가 · 신규 진입 보류"
         if not self.claude.enabled:
             return "꺼짐 (--no-claude) → 신규 매수 없음, 보유 종목 손절·익절만 관리"
         if not self.claude.available:
@@ -501,13 +512,22 @@ class Council:
         return s
 
     # ---- 프롬프트
+    def principles(self, market: str) -> str:
+        if market == "US" and self.codex.cfg.primary:
+            return ("미국 정규장 신규 진입은 체결 원가 기준으로 매매비용 차감 후 +2% 전량 익절이 목표다. "
+                    "15분 내에 목표에 도달할 근거, 거래량, 매도 가능한 호가, 손절 자리를 확인하라. "
+                    "후보가 없으면 대기한다. 최근 거래 복기에서 같은 실패가 반복된 조건을 짚어라.")
+        return PRINCIPLES
+
     def cycle_prompt(self, market: str, phase: str, snapshot: dict, rules: str, closing: bool, deep: str = None,
                      quick: bool = False) -> str:
         ex = {"KR": ("005930", 71200, 69900, 72300, 73800), "US": ("AAPL", 231.5, 226.8, 237.3, 241.0)}[market]
         swing = (',\n  {"action": "SWING", "symbol": "보유 종목", "reason": "오늘 팔지 않고 다음 날로 넘길 이유 (좋은 종목이라는 근거)"}'
                  if closing else "")
         answer = ANSWER.format(ex_sym=ex[0], ex_limit=ex[1], ex_stop=ex[2], ex_tp1=ex[3], ex_tp2=ex[4], swing=swing,
-                               chase="1%" if market == "KR" else "1.2%")
+                               chase="1%" if market == "KR" else "1.2%",
+                               valid_min=5 if market == "US" and self.codex.cfg.primary else 30,
+                               max_valid=5 if market == "US" and self.codex.cfg.primary else 60)
         if quick:
             sig = "\n".join(f"- {x.get('name') or ''}({x['symbol']}): {x['signal']}" for x in snapshot.get("signals", []))
             ext = (f"\n  지금은 정규장 밖({ {'day': '미장 데이마켓', 'pre': '미장 프리마켓', 'after': '국장 애프터마켓'}.get(deep, deep)})"
@@ -518,7 +538,7 @@ class Council:
                                  extra=DEEP_EXTRA.get(deep, "")) + "\n" + answer
         return CYCLE.format(market=MARKET_NAME[market], phase=phase, now=now_kst().strftime("%Y-%m-%d %H:%M"),
                             tools=TOOLS_HINT, web="와 웹 검색" if self.cfg.web_search else "",
-                            principles=PRINCIPLES, bot_does=BOT_DOES.format(rules=rules),
+                            principles=self.principles(market), bot_does=(rules if self.codex.cfg.primary else BOT_DOES.format(rules=rules)),
                             snapshot=json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"), default=str),
                             timeout=self.cfg.quick_timeout if quick else self.ext.timeout if deep else self.cfg.cycle_timeout,
                             answer=answer)
@@ -527,7 +547,7 @@ class Council:
         focus = "외국인·기관 수급, 환율, 전날 미국장" if market == "KR" else "프리마켓 급등주와 이유, 오늘 경제지표·실적 일정"
         web = ", 웹 검색으로 뉴스·일정 확인" if self.cfg.web_search else ""
         return BRIEF.format(market=MARKET_NAME[market], now=now_kst().strftime("%Y-%m-%d %H:%M"), open_at=open_at,
-                            interval=self.cfg.interval_min, tools=TOOLS_HINT, principles=PRINCIPLES,
+                            interval=self.cfg.interval_min, tools=TOOLS_HINT, principles=self.principles(market),
                             snapshot=json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"), default=str),
                             focus=focus, web=web)
 
@@ -536,6 +556,10 @@ class Council:
         """장전 브리핑은 Claude(Opus) 혼자. 매매가 아니라 계획이라서 합의 필요 없음."""
         c = self.cfg
         prompt = self.brief_prompt(market, snapshot, open_at)
+        if self.codex.cfg.primary:
+            res = self.codex.run(prompt, min(self.codex.cfg.timeout, 45))
+            self.codex.save_raw(market, "브리핑", res)
+            return res
         first = None
         res = self.claude.run(prompt, c.brief_model, c.brief_effort, c.brief_timeout, web=c.web_search)
         if not res.ok and c.fallback_model and c.fallback_model != c.brief_model:
@@ -557,6 +581,10 @@ class Council:
             model, effort, timeout, x_timeout = e.model, e.effort, e.timeout, e.timeout
         else:
             model, effort, timeout, x_timeout = c.cycle_model, c.cycle_effort, c.cycle_timeout, self.codex.cfg.timeout
+        if self.codex.cfg.primary:
+            cr = self.codex.run(prompt, min(timeout, 45), "medium")
+            self.codex.save_raw(market, "판단", cr)
+            return self.review(market, phase, snapshot, rules, cr, 35)
         cr = self.claude.run(prompt, model, effort, timeout, web=c.web_search)
         if deep and not cr.ok and not cr.limit_hit and c.cycle_model != model:
             self.claude.save_raw(market, "판단", cr)            # Opus 실패 → Sonnet 으로 한 번 더
@@ -600,9 +628,10 @@ class Council:
     def review_prompt(self, market: str, phase: str, snapshot: dict, rules: str, summary: str,
                       proposals: List[dict], timeout: int, tool_args: list = None) -> str:
         seen, unseen = self.blind_spots(market, proposals, tool_args)
-        return REVIEW.format(market=MARKET_NAME[market], phase=phase, now=now_kst().strftime("%Y-%m-%d %H:%M"),
+        proposer = "Codex" if self.codex.cfg.primary else "Claude"
+        return REVIEW.replace("Claude", proposer).format(market=MARKET_NAME[market], phase=phase, now=now_kst().strftime("%Y-%m-%d %H:%M"),
                              tools=TOOLS_HINT, web="와 웹 검색" if self.codex.cfg.web_search else "", timeout=timeout,
-                             principles=PRINCIPLES, summary=summary or "-",
+                             principles=self.principles(market), summary=summary or "-",
                              proposals=json.dumps(proposals, ensure_ascii=False, indent=1),
                              snapshot=json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"), default=str),
                              rules=f"- 봇 규칙: {rules}", seen=seen or "-", unseen=unseen or "-")
@@ -611,26 +640,35 @@ class Council:
                timeout: int = None, effort: str = None) -> AgentResult:
         """Claude 가 발굴 → 매수·스윙 안이 있으면 Codex 가 심사. 매도·손절가 상향은 Claude 판단대로 바로."""
         cr.parts = [cr]
-        if not cr.ok or not self.codex.available:
+        codex_leads = self.codex.cfg.primary
+        secondary = self.claude if codex_leads else self.codex
+        reviewer = "Claude" if codex_leads else "Codex"
+        if not cr.ok or (not codex_leads and not secondary.available):
             return cr
         need, direct = split_for_review(cr.data.get("actions") or [])
         need += [dict(p, action="PLAN") for p in (cr.data.get("plans") or []) if isinstance(p, dict) and p.get("symbol")]
         if not need:
             return cr
         res = AgentResult(True, text=cr.text, model=cr.model, seconds=cr.seconds, tools=list(cr.tools), who="council")
-        if self.codex.cooling():
-            approved, notes = [], [f"Codex 사용 한도로 {self.codex.cooldown_until:%H:%M}까지 쉼 → 매수안 "
+        if not secondary.available:
+            approved, notes, xr = [], [f"{reviewer} 사용 불가 → 신규 진입 보류"], None
+        elif secondary.cooling():
+            approved, notes = [], [f"{reviewer} 사용 한도로 {secondary.cooldown_until:%H:%M}까지 쉼 → 매수안 "
                                    f"{', '.join(str(a.get('symbol')) for a in need)} 보류"]
             xr = None
         else:
             timeout = timeout or self.codex.cfg.timeout
-            xr = self.codex.run(self.review_prompt(market, phase, snapshot, rules, str(cr.data.get("summary", "")),
-                                                   need, timeout, cr.tool_args), timeout, effort)
-            self.codex.save_raw(market, "심사", xr)
-            if xr.ok:
-                approved, notes = apply_review(need, xr.data.get("reviews"))
+            prompt = self.review_prompt(market, phase, snapshot, rules, str(cr.data.get("summary", "")),
+                                        need, timeout, cr.tool_args)
+            if codex_leads:
+                xr = self.claude.run(prompt, self.cfg.cycle_model, "medium", timeout, web=self.cfg.web_search)
             else:
-                approved, notes = [], [f"Codex 심사 응답 없음 ({xr.error[:100]}) → 매수안 보류"]
+                xr = self.codex.run(prompt, timeout, effort)
+            secondary.save_raw(market, "심사", xr)
+            if xr.ok:
+                approved, notes = apply_review(need, xr.data.get("reviews"), "Codex" if codex_leads else "Claude", reviewer)
+            else:
+                approved, notes = [], [f"{reviewer} 심사 응답 없음 ({xr.error[:100]}) → 매수안 보류"]
             res.model = f"{cr.model}+{xr.model}"
             res.seconds = cr.seconds + xr.seconds
             res.tools += xr.tools

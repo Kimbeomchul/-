@@ -9,12 +9,13 @@
 수량은 Claude 가 아니라 여기서 계산한다.
 """
 import json
+import math
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from .brackets import split_tp1
+from .brackets import split_tp1, net_exit_price
 from .config import Config, SleeveConfig, USFilterConfig
 from .models import Position
 from .net import now_kst
@@ -126,11 +127,13 @@ class BotState:
     sleeves: Dict[str, SleeveState] = field(default_factory=lambda: {"KR": SleeveState("KR"), "US": SleeveState("US")})
     brief: Dict[str, dict] = field(default_factory=dict)        # 시장별 오늘 브리핑 {day, text, watch}
     last_cycle: Dict[str, dict] = field(default_factory=dict)   # 시장별 직전 Claude 판단 요약
+    codex_cooldown_until: str = ""
     claude_cooldown_until: str = ""                             # 사용 한도 초과 시 이 시각까지 호출 안 함
 
     def save(self, path: Path) -> None:
         data = {"sleeves": {k: v.to_dict() for k, v in self.sleeves.items()}, "brief": self.brief,
-                "last_cycle": self.last_cycle, "claude_cooldown_until": self.claude_cooldown_until}
+                "last_cycle": self.last_cycle, "claude_cooldown_until": self.claude_cooldown_until,
+                "codex_cooldown_until": self.codex_cooldown_until}
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         tmp.replace(path)
@@ -146,6 +149,7 @@ class BotState:
                 st.sleeves[k] = SleeveState.from_dict(v)
             st.brief, st.last_cycle = d.get("brief", {}), d.get("last_cycle", {})
             st.claude_cooldown_until = d.get("claude_cooldown_until", "")
+            st.codex_cooldown_until = d.get("codex_cooldown_until", "")
         else:                                                   # 예전 형식 (국장만)
             kr = st.sleeves["KR"]
             kr.positions = {k: Position.from_dict(v) for k, v in d.get("positions", {}).items()}
@@ -193,6 +197,9 @@ class BuyPlan:
     tier: str = "normal"
     risk_amount: float = 0.0
     notional: float = 0.0
+    commission: float = 0.0
+    trigger: float = 0.0
+    expires: Optional[datetime] = None
     notes: List[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
@@ -204,7 +211,7 @@ class BuyPlan:
 def _num(x) -> Optional[float]:
     try:
         v = float(str(x).replace(",", "").replace("$", "").replace("원", ""))
-        return v if v > 0 else None
+        return v if v > 0 and math.isfinite(v) else None
     except (TypeError, ValueError):
         return None
 
@@ -348,10 +355,13 @@ def plan_buy(req: dict, q: Quote, sleeve: SleeveState, scfg: SleeveConfig, uf: U
         plan.notes.append("오늘 목표 달성 → 수량 절반")
     room = budget * scfg.max_open_risk - sleeve.open_risk()
     held_value = sum((prices.get(c) or p.entry) * p.qty for c, p in sleeve.positions.items())
-    free = min(cash, budget - held_value)
-    q_risk = int(risk_amt // R)
-    q_room = int(max(0.0, room) // R)
-    q_weight = int(budget * wcap // limit)
+    free = min(cash, budget * scfg.max_exposure_pct - held_value)
+    loss_per_share = R
+    if scfg.net_target:
+        loss_per_share = limit * (1 + fee) - stop * (1 - scfg.stop_limit_slip) * (1 - fee - scfg.sell_levy)
+    q_risk = int(risk_amt // loss_per_share)
+    q_room = int(max(0.0, room) // loss_per_share)
+    q_weight = int(budget * wcap // (limit * (1 + fee) if scfg.net_target else limit))
     q_cash = int(max(0.0, free) // (limit * (1 + fee)))
     qty = min(q_risk, q_room, q_weight, q_cash)
     # 최소 금액: 너무 작게 사면 익절해도 수수료 빼면 남는 게 없음 → 최소 금액까지 올리되, 손실 한도는 1.5배까지만 허용
@@ -370,10 +380,14 @@ def plan_buy(req: dict, q: Quote, sleeve: SleeveState, scfg: SleeveConfig, uf: U
         what = {q_risk: "1회 손실 한도", q_room: "보유 종목 전체 손실 한도", q_weight: "종목 비중 한도",
                 q_cash: "현금"}[min(q_risk, q_room, q_weight, q_cash)]
         return no(f"수량 0주 ({what} 때문에 1주도 못 삼: 1주 {limit:g}, 손절폭 {R:g})")
+    if scfg.net_target:
+        tp1 = tp2 = net_exit_price(limit * (1 + fee), qty, scfg.net_target,
+                                   fee + scfg.sell_levy)
     plan.ok = True
-    plan.qty, plan.tp1_qty = qty, split_tp1(qty, scfg.tp1_fraction)
+    plan.commission = fee
+    plan.qty, plan.tp1_qty = qty, qty if scfg.net_target else split_tp1(qty, scfg.tp1_fraction)
     plan.limit, plan.stop, plan.tp1, plan.tp2, plan.tier = limit, stop, tp1, tp2, tier
-    plan.risk_amount, plan.notional = round(qty * R, 2), round(qty * limit, 2)
+    plan.risk_amount, plan.notional = round(qty * loss_per_share, 2), round(qty * limit, 2)
     return plan
 
 
@@ -401,7 +415,7 @@ def plan_adjust(pos: Position, req: dict, price: float) -> tuple:
             notes.append("손절가가 현재가와 너무 가까움/위")
         else:
             changes["stop"] = ceil_px(pos.market, stop)
-    tp2 = _num(req.get("tp2"))
+    tp2 = None if pos.net_target else _num(req.get("tp2"))
     if tp2:
         if tp2 <= price * 1.002 or tp2 <= pos.entry:
             notes.append("2차 익절가는 현재가·평단보다 위여야 함")

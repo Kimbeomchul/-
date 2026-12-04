@@ -34,6 +34,9 @@ class SleeveConfig:
     min_size_risk_over: float = 1.5       # 최소 금액을 맞추느라 손실 한도를 넘는 건 1.5배까지만 (넘으면 매수 안 함)
     vol_max_stop_pct: float = 0.06        # 변동성 큰 종목(5분봉 진폭 큼)은 손절폭 상한을 여기까지 넓힘 — 대신 수량이 줄어 잃는 돈은 같음
     vol_stop_mult: float = 3.0            # 손절폭 상한 = max(기본 상한, 5분봉 평균 진폭 × 3), 단 vol_max_stop_pct 까지
+    net_target: float = 0.0              # 체결 원가 대비 전량 익절 목표
+    max_exposure_pct: float = 1.0        # 이 시장에서 봇이 관리하는 총 보유 비중 상한
+    sell_levy: float = 0.0               # 예상 매도 부과금 비율
     min_tp1_r: float = 1.0                # 1차 익절은 최소 손절폭의 1배 위 (4% 걸고 1.5% 먹는 구조 금지)
     big_cap: float = 20e12                # 이 시총 넘는 대형주는 큰 재료(±3%) 없으면 후보 뒤로 (국장 20조)
     min_amount: float = 30e9              # 후보 최소 오늘 거래대금 (국장 300억) — 못 파는 종목 거름
@@ -117,8 +120,8 @@ class ClaudeConfig:
 
 @dataclass
 class CodexConfig:
-    """두 번째 의견: OpenAI Codex CLI 가 설치돼 있으면 Claude 와 같은 질문을 동시에 던지고,
-    둘 다 같은 매매를 말할 때만 실행한다 (consensus.py). 설치 안 돼 있으면 Claude 혼자 판단."""
+    """Codex CLI 설정. 기본 초단타는 주 판단, runner는 매수안 심사에 사용한다."""
+    primary: bool = False                 # 기본 초단타에서는 Codex 주 판단, Claude 보조 심사
     enabled: bool = True                  # 설치돼 있으면 사용 (--no-codex 로 끔)
     model: str = ""                       # 빈 값 = Codex 기본 모델 (ChatGPT 플랜 기본값)
     effort: str = "medium"                # model_reasoning_effort
@@ -241,6 +244,13 @@ def apply_scalp(cfg: "Config") -> "Config":
         s.max_positions, s.max_open_risk, s.risk_per_trade = 6, 0.04, 0.01
         s.tp1_fraction, s.min_reward_r, s.min_tp1_r = 0.5, 2.0, 1.0
         s.tiers = {"a_grade": (1.5, 0.35), "normal": (1.0, 0.30), "high": (0.6, 0.20), "very_high": (0.4, 0.15)}
+    us = cfg.us
+    us.net_target, us.max_exposure_pct, us.sell_levy = 0.02, 0.20, 0.0000278
+    us.max_positions, us.risk_per_trade = 1, 0.0025
+    us.min_notional = us.min_notional_pct = 0.0
+    us.tiers = {tier: (min(mult, 1.0), min(weight, 0.10)) for tier, (mult, weight) in us.tiers.items()}
+    us.entry_wait_sec = 5
+    cfg.codex.primary = True
     g = cfg.guard
     g.trail_bars, g.trail_min_step, g.trail_gap = 3, 0.002, 0.003
     g.max_entries_per_day, g.loss_streak, g.cooldown_min = 30, 3, 30
