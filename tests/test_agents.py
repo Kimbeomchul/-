@@ -210,3 +210,16 @@ def test_codex_command_line(setup):
     assert cmd[cmd.index("-s") + 1] == "read-only" and cmd[-1] == "-"
     env = [c for c in cmd if c.startswith("mcp_servers.kstock.env=")][0]
     assert server.token in env and 'KSTOCK_AGENT="codex"' in env
+
+
+def test_codex_is_pointed_at_what_claude_did_not_check(setup):
+    bot, council, server, _ = setup
+    seen, unseen = Council.blind_spots("KR", [BUY], [("candles", {"symbol": "900001", "interval": "5m"}),
+                                                     ("investor_flows", {"symbol": "900001"}),
+                                                     ("market_overview", {"market": "KR"})])
+    assert "900001: candles(5m), investor_flows" in seen and "전체: market_overview" in seen
+    assert "1분봉" in unseen and "일봉" in unseen and "호가" in unseen and "뉴스" in unseen
+    assert "5분봉" not in unseen and "외인·기관 수급" not in unseen
+    p = council.review_prompt("KR", "장중", {}, "규칙", "s", [BUY], 150,
+                              [("candles", {"symbol": "900001", "interval": "5m"})])
+    assert "두 번째 눈" in p and "Claude 가 안 본 것" in p and "900001: candles(5m)" in p
