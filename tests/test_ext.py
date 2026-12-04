@@ -114,9 +114,33 @@ def test_kr_aftermarket_local_guard_limit_sell_and_exit(tmp_path):
         p = bot.sleeve("KR").positions["900001"]
         assert p.session == "after" and p.guard == "local" and p.orders == []
         clock.t = at(19, 46)
+        p.entry = bot.m.last_price("900001") * 1.02              # 손실 중 → 손해 보고 팔지 않고 다음 날로
         bot._ext_tick("KR", "after", bot.ext_now("KR")[1], clock.t)
-    assert "900001" not in bot.sleeve("KR").positions             # 19:45 정리
+        assert "900001" in bot.sleeve("KR").positions and p.mode == "SWING" and not sold
+        p.mode, p.entry = "DAY", bot.m.last_price("900001") * 0.98   # 수익 중 → 19:45 정리
+        clock.t = at(19, 48)
+        bot._ext_tick("KR", "after", bot.ext_now("KR")[1], clock.t)
+    assert "900001" not in bot.sleeve("KR").positions
     assert sold and sold[-1] and sold[-1] < bot.m.last_price("900001")   # 시장가 대신 현재가 아래 지정가
+    log = (bot.home / "실시간로그.txt").read_text(encoding="utf-8-sig")
+    assert "🌙 다음 날로 | 국장" in log and "손해 보고 팔지 않음" in log
+
+
+def test_a_grade_only_when_all_conditions_met(tmp_path):
+    from kstock_bot.risk import Quote
+    clock = VirtualClock(at(10, 0))
+    with clock:
+        bot = make_demo_bot(tmp_path / "h", clock, DAY)
+        bot.tick(at(9, 59))
+        bot.quote_facts = lambda sym: Quote(price=10_000.0, prev_close=9_900.0, atr_pct=0.05, dollar_volume=1e11,
+                                            spread_pct=0.001, market_cap=5e12)
+        bot._kr_cache = {"900005": (at(10, 0), {"외인_최근일_억": 12.0})}
+        req = {"symbol": "900005", "limit": 10_000, "stop": 9_650, "tp1": 10_400, "tp2": 11_100, "risk": "a_grade"}
+        weak = bot.plan_buy(dict(req, _source="정기판단", reason="Claude: x / Codex 승인: y"))
+        assert weak.ok and weak.tier == "normal" and any("A급 조건 미달" in n for n in weak.notes)
+        a = bot.plan_buy(dict(req, _source="조건부계획", reason="Claude: x / Codex 승인: y"))
+        assert a.ok and a.tier == "a_grade" and a.risk_amount > weak.risk_amount
+
 
 
 def test_status_line_says_what_is_next(tmp_path):

@@ -20,9 +20,10 @@ from .models import Position
 from .net import now_kst
 from .px import ceil_px, floor_px
 
-TIER_ORDER = ["normal", "high", "very_high"]
-TIER_NAMES = {"normal": "보통", "high": "위험", "very_high": "아주 위험"}
-_TIER_ALIASES = {"보통": "normal", "low": "normal", "medium": "high", "위험": "high", "높음": "high",
+TIER_ORDER = ["a_grade", "normal", "high", "very_high"]
+TIER_NAMES = {"a_grade": "A급", "normal": "보통", "high": "위험", "very_high": "아주 위험"}
+_TIER_ALIASES = {"a": "a_grade", "a급": "a_grade", "a+": "a_grade", "a_plus": "a_grade", "best": "a_grade",
+                 "보통": "normal", "low": "normal", "medium": "high", "위험": "high", "높음": "high",
                  "아주위험": "very_high", "아주 위험": "very_high", "매우위험": "very_high", "very high": "very_high",
                  "veryhigh": "very_high", "extreme": "very_high"}
 
@@ -294,6 +295,8 @@ def plan_buy(req: dict, q: Quote, sleeve: SleeveState, scfg: SleeveConfig, uf: U
     if reject:
         return no(reject)
     tier = max_tier(req.get("risk"), auto)
+    if norm_tier(req.get("risk")) == "a_grade" and auto == "normal":
+        tier = "a_grade"                                   # A급은 숫자상 위험 요소가 없을 때만 유지
     if tier != norm_tier(req.get("risk")):
         plan.notes.append(f"위험 등급 {TIER_NAMES[norm_tier(req.get('risk'))]} → {TIER_NAMES[tier]} ({', '.join(why)})")
     if mk == "US" and tier == "very_high":

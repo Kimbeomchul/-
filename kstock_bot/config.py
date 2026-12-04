@@ -23,8 +23,8 @@ class SleeveConfig:
     max_stop_pct: float = 0.035           # 손절폭 최대 (넘으면 이 값으로 좁힘)
     min_tp1_pct: float = 0.012            # 1차 익절은 최소 이만큼 위 (수수료 넘는 수익)
     default_tp1_pct: float = 0.015        # Claude가 1차 익절가를 안 주면 +1.5%
-    tp1_fraction: float = 0.5             # 1차 익절 때 파는 비율 (나머지는 손절가를 본전으로 올려서 보유)
-    min_reward_r: float = 1.5             # 2차 익절은 최소 손절폭 × 1.5 위
+    tp1_fraction: float = 0.34            # 1차 익절 때 1/3 만 팔고 2/3 는 따라 올리는 손절로 길게 (이익은 크게)
+    min_reward_r: float = 3.0             # 2차 익절은 최소 손절폭 × 3 위 (그 사이는 따라 올리는 손절이 지킴)
     max_chase_pct: float = 0.01           # 지정가가 현재가보다 1% 넘게 높으면 추격으로 보고 거절
     stop_limit_slip: float = 0.01         # 서버 손절 주문: 감시가 닿으면 감시가 -1% 지정가로 매도 (사실상 즉시 체결)
     breakeven_buffer: float = 0.003       # 1차 익절 후 손절가 = 평단 +0.3% (수수료·세금 포함 본전)
@@ -39,6 +39,7 @@ class SleeveConfig:
     issue_move_pct: float = 0.03          # ...단, 오늘 ±3% 넘게 움직이면 '큰 이슈'로 보고 허용
     # 위험 등급별 (손실 한도 배수, 한 종목 최대 비중)
     tiers: dict = field(default_factory=lambda: {
+        "a_grade": (1.5, 0.40),           # A급 자리 (분봉 신호·조건부 계획 + Codex 승인 + 장 분위기 정상 + 국장은 수급) 만
         "normal": (1.0, 0.40),
         "high": (0.5, 0.25),
         "very_high": (0.25, 0.15),
@@ -82,7 +83,8 @@ class USFilterConfig:
     max_very_high_positions: int = 1      # '아주 위험' 종목은 동시에 1개까지
     no_entry_first_min: int = 15          # 정규장 시작 후 15분은 진입 금지 (갭 출렁임)
     last_entry_before_close_min: int = 60 # 마감 60분 전부터 신규 진입 금지
-    exit_before_close_min: int = 10       # 마감 10분 전 전부 정리 (미장은 오버나이트 안 함)
+    exit_before_close_min: int = 10       # 마감 10분 전: 수익 중인 종목은 정리, 손실 중인 종목은 손해 보고 팔지 않고 다음 날로
+    closing_review_before_min: int = 30   # 마감 30분 전 Claude 마감 판단 (보유 종목 정리 vs 다음 날로)
 
 
 @dataclass
