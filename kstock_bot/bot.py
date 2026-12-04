@@ -456,7 +456,10 @@ class Bot:
     # ================================================================ Claude 에게 주는 정보
     def rules_text(self, market: str) -> str:
         s = self.cfg.sleeve(market)
-        t = (f"손절폭 {s.min_stop_pct:.1%}~{s.max_stop_pct:.1%} (벗어나면 조정), 1차 익절 최소 +{s.min_tp1_pct:.1%}, "
+        mode = ("[초단타 모드] 변동성 큰 종목 여러 개를 소액씩 5~30분 짧게: 1R 에서 절반 익절·2차 익절 2R, 1차 익절 뒤 손절가는 "
+                "최근 3분 저점 따라 바짝. 지금 터지는 종목을 넓게 보고 조건부 계획(plans)을 최대 8개까지 적극적으로 걸어라. "
+                "한 번에 여러 종목 동시 보유 가능 (전체 손절 위험 합계로 제한). ") if self.cfg.strategy == "scalp" else ""
+        t = mode + (f"손절폭 {s.min_stop_pct:.1%}~{s.max_stop_pct:.1%} (벗어나면 조정), 1차 익절 최소 +{s.min_tp1_pct:.1%}, "
              f"2차 익절 ≥ 손절폭×{s.min_reward_r:g}, 지정가는 현재가 +{s.max_chase_pct:.1%} 이내, 동시 보유 {s.max_positions}종목, "
              f"오늘 손절한 종목 재진입 금지, 손절가는 올리기만 가능, "
              f"최근 하루 평균 진폭 {s.min_atr_pct:.1%} 미만인 저변동 종목(SPY·QQQ·대형 우량주)은 오늘 ±{s.issue_move_pct:.0%} "
@@ -1751,7 +1754,9 @@ class Bot:
             self.agent.cooldown_until = cd
         mode = "⚠️ 실거래 (토스증권 실제 계좌)" if self.broker.real else "🧪 모의투자 (가짜돈, 실제 주문 없음)"
         lines = [f"🤖 주식 봇 시작 · {mode}", f"시세: {self.m.name}",
-                 f"판단: {self.agent.status if self.agent else '없음'}"]
+                 f"판단: {self.agent.status if self.agent else '없음'}",
+                 "전략: " + ("⚡ 초단타 (동시 8종목·종목당 손실 0.6%·전체 3% 이내·1R 절반 익절·2R)" if self.cfg.strategy == "scalp"
+                            else "🏃 이익 길게 (동시 4종목·1/3 익절·3R)") + " — 초단타 끄기: --runner"]
         for mk in self.cfg.markets:
             s = self.clock.session(mk)
             src = self.clock.source.get(mk, "")

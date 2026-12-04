@@ -18,6 +18,7 @@
   --interval 분        Claude 판단 주기 (기본 15분)
   --no-claude          판단 끄기 (신규 매수 없음, 보유 종목 손절·익절만 관리)
   --no-codex           Codex 두 번째 의견 끄기 (Claude 혼자 판단)
+  --runner             초단타 모드(기본) 대신 이익을 길게 가져가는 모드 (1/3 익절·3R·동시 4종목)
   --no-ext             미장 프리마켓·국장 애프터마켓 매매 끄기 (기본은 켜짐: 한 번에 1종목, 소액, Opus 로 깊게 분석)
   --adopt              원래 갖고 있던(봇이 안 산) 종목도 봇이 손절·익절 걸고 관리
   --reset              (--test 전용) 가짜돈으로 처음부터 다시 시작
@@ -183,6 +184,7 @@ def main() -> None:
     ap.add_argument("--no-codex", action="store_true", help="Codex 두 번째 의견 끄기")
     ap.add_argument("--adopt", action="store_true", help="원래 갖고 있던 종목도 봇이 관리")
     ap.add_argument("--no-ext", action="store_true", help="미장 프리마켓·국장 애프터마켓 매매 끄기 (정규장만)")
+    ap.add_argument("--runner", action="store_true", help="초단타 모드 끄기 → 이익 길게 가져가는 모드 (1/3 익절·3R)")
     ap.add_argument("--reset", action="store_true", help="모의투자 기록 초기화")
     ap.add_argument("--days", type=int, default=250, help="backfill 일수")
     ap.add_argument("--top", type=int, default=200, help="collect/backfill 대상: 거래대금 상위 몇 종목")
@@ -193,6 +195,9 @@ def main() -> None:
         cfg.markets = (args.market.upper(),)
     if args.interval:
         cfg.claude.interval_min = max(5, args.interval)
+    if not args.runner:
+        from .config import apply_scalp
+        apply_scalp(cfg)
     if args.no_ext:
         cfg.ext.us_premarket = cfg.ext.kr_aftermarket = False
 

@@ -225,8 +225,33 @@ class UniverseConfig:
     watchlist_size: int = 20
 
 
+def apply_scalp(cfg: "Config") -> "Config":
+    """초단타 모드: 변동성 큰 종목 여러 개를 소액씩, 짧게 (5~30분). 실행할 때 기본으로 켜짐 (--runner 로 끔).
+
+    '제한 없이'가 아니라 '종목 수는 넉넉히, 대신 동시에 다 틀려도 잃는 돈은 묶어둠':
+      - 동시 보유 8종목, 종목당 손실은 잔고의 0.6% (보통) — 여러 개를 작게
+      - 보유 종목 전체가 한꺼번에 손절돼도 3% 이내, 하루 -2% 면 신규 중단 (변동성 큰 종목은 같이 빠지는 날이 있음)
+      - 1R 에서 절반 익절, 2차 익절 2R, 1차 익절 뒤 손절가를 최근 3개 1분봉 저점 따라 바짝
+      - 분봉 스캐너 30초마다, 신호 기준 완화, 조건부 계획 최대 8개
+    """
+    for s in (cfg.kr, cfg.us):
+        s.max_positions, s.max_open_risk, s.risk_per_trade = 8, 0.03, 0.006
+        s.tp1_fraction, s.min_reward_r, s.min_tp1_r = 0.5, 2.0, 1.0
+        s.tiers = {"a_grade": (1.5, 0.30), "normal": (1.0, 0.25), "high": (0.6, 0.15), "very_high": (0.35, 0.10)}
+    g = cfg.guard
+    g.trail_bars, g.trail_min_step, g.trail_gap = 3, 0.002, 0.003
+    g.max_entries_per_day, g.loss_streak, g.cooldown_min = 30, 3, 30
+    sc = cfg.scan
+    sc.every_sec, sc.vol_mult, sc.max_per_hour, sc.min_gap_min = 30, 2.0, 20, 2
+    sc.symbol_cooldown_min, sc.plan_vol_mult, sc.plan_max = 10, 1.3, 8
+    cfg.ext.max_positions, cfg.ext.max_entries = 2, 5
+    cfg.strategy = "scalp"
+    return cfg
+
+
 @dataclass
 class Config:
+    strategy: str = "runner"              # runner: 이익 길게 / scalp: 초단타 (apply_scalp)
     kr: SleeveConfig = field(default_factory=kr_sleeve)
     us: SleeveConfig = field(default_factory=us_sleeve)
     us_filter: USFilterConfig = field(default_factory=USFilterConfig)
