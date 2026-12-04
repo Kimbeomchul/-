@@ -20,11 +20,12 @@ MINUTE = timedelta(minutes=1)
 @dataclass(frozen=True)
 class Allocation:
     label: str
-    slots: int
+    slots: int | None
     per_trade: float
     risk_cap: float
     weight: float
     exposure: float
+    max_hold_min: int | None = 15
 
 
 BASELINE = Allocation("기존 1종목", 1, .0025, .0025, .10, .20)
@@ -34,7 +35,7 @@ SPLIT = Allocation("2종목 · 같은 총위험", 2, .00125, .0025, .10, .20)
 def allocations(cfg):
     us = cfg.us
     return (BASELINE, SPLIT, Allocation("운영 배분 · 보통 등급", us.max_positions, us.risk_per_trade,
-                                      us.max_open_risk, us.tiers["normal"][1], us.max_exposure_pct))
+                                      us.max_open_risk, us.tiers["normal"][1], us.max_exposure_pct, max_hold_min=None))
 
 
 
@@ -137,7 +138,8 @@ def simulate(day, entries, capital, allocation, cfg):
         equity = cash + sum(last_price[sym] * p.qty for sym, p in held.items())
         halted |= equity <= capital * (1 - cfg.us.daily_loss_limit)
         for sym, signal_close in entries.get(t, []):
-            if halted or len(held) >= allocation.slots or len(trades) + len(held) >= cfg.guard.max_entries_per_day:
+            full = allocation.slots is not None and len(held) >= allocation.slots
+            if halted or full or len(trades) + len(held) >= cfg.guard.max_entries_per_day:
                 break
             if sym in held or sym in stopped:
                 continue
@@ -166,7 +168,9 @@ def simulate(day, entries, capital, allocation, cfg):
             bar = series[sym].get(t)
             if not bar:
                 continue
-            if t - p.at >= 15 * MINUTE:
+            timed_exit = (t - p.at >= allocation.max_hold_min * MINUTE if allocation.max_hold_min is not None
+                          else t >= end - cfg.us_filter.exit_before_close_min * MINUTE)
+            if timed_exit:
                 px = floor_px("US", bar.open * (1 - slip))
             elif bar.low <= p.stop:
                 px = floor_px("US", min(bar.open, p.stop) * (1 - slip))
@@ -211,12 +215,15 @@ def report(home: Path, days=14, capital=2000.0, market=None, now=None):
     # KST 정오를 미장 정규장 거래일 구분 기준으로 사용 (자정 이후 청산도 전날 세션).
     day = (now - timedelta(hours=12)).date()
     since = day - timedelta(days=days - 1)
-    actual = []
+    actual, carries = [], []
     for trade in round_trips(load(home / FILE)):
         t = datetime.fromisoformat(trade["exit_time"])
         if trade["market"] == "US" and since <= (t - timedelta(hours=12)).date() <= day and t <= now:
             actual.append((t, trade["pnl"]))
+            if (trade["exits"][-1].get("review") or {}).get("carry_until_day"):
+                carries.append((t, trade["pnl"]))
     lines = [f"미장 {since} ~ {day} · USD", ("모의" if home.name == "test" else "운영") + " 일지의 미장 완료 거래  " + statistics(actual)]
+    lines.append("익일 보유 승인 후 완료 거래  " + statistics(carries))
     variants = allocations(cfg)
     results = [[] for _ in variants]
     goal_hits = [0] * len(variants)
@@ -247,7 +254,7 @@ def report(home: Path, days=14, capital=2000.0, market=None, now=None):
             if sum(pnl for _, pnl in trades) >= capital * cfg.us.daily_target and not open_count:
                 goal_hits[i] += 1
     lines.append(f"분봉 스캐너 백테스트 · 마감 {sessions}세션 · 세션별 시작금 ${capital:,.2f} · 분봉 미수집 {missing}종목·일")
-    lines.append(f"후보 관측 유효 구간 {observed_minutes}/{possible_minutes}분 · 분봉 가정 체결, AI 심사·호가 잔량 미반영")
+    lines.append(f"후보 관측 유효 구간 {observed_minutes}/{possible_minutes}분 · 분봉 가정 체결, AI 심사·익일 보유·호가 잔량 미반영")
     for i, allocation in enumerate(variants):
         lines.append(f"{allocation.label}  {statistics(results[i])} · 일간 +2% 마감 {goal_hits[i]}/{sessions}일 · 청산 미확인 {unclosed[i]}건")
     if missing or any(unclosed):

@@ -191,7 +191,7 @@ REVIEW = """너는 내 주식 단타 매매의 리스크 심사역이자 '두 �
 
 ## 답 형식 — JSON 객체 하나만
 {{"summary": "심사 의견 한두 줄",
- "reviews": [{{"symbol": "종목", "action": "BUY 또는 PLAN (심사한 안 그대로)", "approve": true,
+ "reviews": [{{"symbol": "종목", "action": "BUY, PLAN 또는 SWING (심사한 안 그대로)", "approve": true,
               "reason": "승인/거절 이유 (무엇을 확인했는지)", "stop": 0, "tp1": 0, "tp2": 0, "limit": 0, "trigger": 0, "risk": "normal"}}]}}
 고치지 않는 숫자는 빼라.
 """
@@ -401,6 +401,8 @@ class CodexAgent(CliAgent):
             cmd.append("--ephemeral")
         if c.model:
             cmd += ["-m", c.model]
+        if c.service_tier:
+            cmd += ["-c", f"service_tier={json.dumps(c.service_tier)}"]
         cmd += ["-c", f"model_reasoning_effort={json.dumps(effort or c.effort)}",
                 "-c", f"mcp_servers.kstock.command={json.dumps(sys.executable)}",
                 "-c", f"mcp_servers.kstock.args={json.dumps([MCP_SERVER])}",
@@ -446,13 +448,16 @@ class CodexAgent(CliAgent):
             pass
         if not text.strip() and not failed:
             failed = True
-        res = AgentResult(False, model=self.model_name, seconds=sec, tools=self._calls(), who=self.who)
+        res = AgentResult(False, model=self.model_name, seconds=sec, tools=self._calls(), who=self.who,
+                          tool_args=self._call_args())
         detail = " | ".join(e for e in errors[-3:] if e) or err[-300:] or f"종료 코드 {r.returncode}"
         return self._finish(res, text if not failed else (text or detail), failed, f"{detail} {err[-500:]}")
 
 
 class Council:
     """주 판단자의 매매안과 보조 심사자의 진입 승인을 연결한다."""
+
+    PRIMARY_TIMEOUT = 45
 
     def __init__(self, home: Path, cfg: ClaudeConfig, codex_cfg: CodexConfig = None, server=None,
                  enabled: bool = True, codex: bool = True, claude_exe: str = None, codex_exe: str = None,
@@ -486,7 +491,8 @@ class Council:
     def label(self) -> str:
         """지금 누가 판단하는지 (로그 한 줄용)."""
         if self.codex.cfg.primary:
-            return f"Codex {self.codex.model_name} ({self.codex.cfg.effort}) 주 판단 · Claude 주문안 검증"
+            speed = " · Fast 요청" if self.codex.cfg.service_tier == "priority" else ""
+            return f"Codex {self.codex.model_name} ({self.codex.cfg.effort}{speed}) 주 판단 · Claude 주문안 검증"
         if self.codex.available and not self.codex.cooling():
             return "Claude(발굴) + Codex(승인)"
         return "Claude" + (" (Codex 한도로 쉬는 중)" if self.codex.available else "")
@@ -515,15 +521,21 @@ class Council:
     def principles(self, market: str) -> str:
         if market == "US" and self.codex.cfg.primary:
             return ("미국 정규장 신규 진입은 체결 원가 기준으로 매매비용 차감 후 +2% 전량 익절이 목표다. "
-                    "15분 내에 목표에 도달할 근거, 거래량, 매도 가능한 호가, 손절 자리를 확인하라. "
+                    "종목별 호재의 지속 시간, 거래량, 호가와 손절 자리를 확인하라. 강한 호재가 다음 거래일까지 유효하면 마감 심사에 SWING을 제안하라. "
                     "후보가 없으면 대기한다. 최근 거래 복기에서 같은 실패가 반복된 조건을 짚어라.")
         return PRINCIPLES
 
     def cycle_prompt(self, market: str, phase: str, snapshot: dict, rules: str, closing: bool, deep: str = None,
                      quick: bool = False) -> str:
+        timeout = self.cfg.quick_timeout if quick else self.ext.timeout if deep else self.cfg.cycle_timeout
+        if self.codex.cfg.primary:
+            timeout = min(timeout, self.PRIMARY_TIMEOUT)
         ex = {"KR": ("005930", 71200, 69900, 72300, 73800), "US": ("AAPL", 231.5, 226.8, 237.3, 241.0)}[market]
         swing = (',\n  {"action": "SWING", "symbol": "보유 종목", "reason": "오늘 팔지 않고 다음 날로 넘길 이유 (좋은 종목이라는 근거)"}'
                  if closing else "")
+        if closing and market == "US" and self.codex.cfg.primary:
+            swing = (',\n  {"action":"SWING","symbol":"당일 보유 종목","catalyst":"구체적인 호재와 다음 거래일까지 지속될 근거",'
+                     '"source":"검증한 공시·기업 발표·보도의 출처","reason":"보유 근거와 무효화 조건"}')
         answer = ANSWER.format(ex_sym=ex[0], ex_limit=ex[1], ex_stop=ex[2], ex_tp1=ex[3], ex_tp2=ex[4], swing=swing,
                                chase="1%" if market == "KR" else "1.2%",
                                valid_min=5 if market == "US" and self.codex.cfg.primary else 30,
@@ -532,7 +544,7 @@ class Council:
             sig = "\n".join(f"- {x.get('name') or ''}({x['symbol']}): {x['signal']}" for x in snapshot.get("signals", []))
             ext = (f"\n  지금은 정규장 밖({ {'day': '미장 데이마켓', 'pre': '미장 프리마켓', 'after': '국장 애프터마켓'}.get(deep, deep)})"
                    " → 거래가 적으니 호가 차이·체결은 꼭 확인." if deep else "")
-            answer = QUICK.format(signals=sig or "-", ext=ext, timeout=self.cfg.quick_timeout) + "\n" + answer
+            answer = QUICK.format(signals=sig or "-", ext=ext, timeout=timeout) + "\n" + answer
         elif deep:
             answer = DEEP.format(session={"day": "미장 데이마켓", "pre": "미장 프리마켓", "after": "국장 애프터마켓"}.get(deep, deep),
                                  extra=DEEP_EXTRA.get(deep, "")) + "\n" + answer
@@ -540,7 +552,7 @@ class Council:
                             tools=TOOLS_HINT, web="와 웹 검색" if self.cfg.web_search else "",
                             principles=self.principles(market), bot_does=(rules if self.codex.cfg.primary else BOT_DOES.format(rules=rules)),
                             snapshot=json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"), default=str),
-                            timeout=self.cfg.quick_timeout if quick else self.ext.timeout if deep else self.cfg.cycle_timeout,
+                            timeout=timeout,
                             answer=answer)
 
     def brief_prompt(self, market: str, snapshot: dict, open_at: str) -> str:
@@ -557,7 +569,7 @@ class Council:
         c = self.cfg
         prompt = self.brief_prompt(market, snapshot, open_at)
         if self.codex.cfg.primary:
-            res = self.codex.run(prompt, min(self.codex.cfg.timeout, 45))
+            res = self.codex.run(prompt, min(self.codex.cfg.timeout, self.PRIMARY_TIMEOUT))
             self.codex.save_raw(market, "브리핑", res)
             return res
         first = None
@@ -582,7 +594,7 @@ class Council:
         else:
             model, effort, timeout, x_timeout = c.cycle_model, c.cycle_effort, c.cycle_timeout, self.codex.cfg.timeout
         if self.codex.cfg.primary:
-            cr = self.codex.run(prompt, min(timeout, 45), self.codex.cfg.effort)
+            cr = self.codex.run(prompt, min(timeout, self.PRIMARY_TIMEOUT), self.codex.cfg.effort)
             self.codex.save_raw(market, "판단", cr)
             return self.review(market, phase, snapshot, rules, cr, 35)
         cr = self.claude.run(prompt, model, effort, timeout, web=c.web_search)
@@ -621,7 +633,7 @@ class Council:
             seen_lines.append(f"{sym}: " + (", ".join(got) if got else "도구로 직접 본 것 없음 (스냅샷 숫자만)"))
             miss = [desc for key, desc in want if key not in got and not (key == "WebSearch")]
             if market == "US":
-                miss.append("웹 검색 — 급등 이유, 유상증자(offering)·희석, 실적 일정 (Claude 의 검색 여부는 기록 안 됨)")
+                miss.append("웹 검색 — 급등 이유, 유상증자(offering)·희석, 실적 일정 (발굴 단계의 검색 여부는 기록 안 됨)")
             unseen_lines.append(f"{sym}: " + " / ".join(miss))
         return "\n".join(seen_lines), "\n".join(unseen_lines)
 
@@ -629,7 +641,11 @@ class Council:
                       proposals: List[dict], timeout: int, tool_args: list = None) -> str:
         seen, unseen = self.blind_spots(market, proposals, tool_args)
         proposer = "Codex" if self.codex.cfg.primary else "Claude"
-        return REVIEW.replace("Claude", proposer).format(market=MARKET_NAME[market], phase=phase, now=now_kst().strftime("%Y-%m-%d %H:%M"),
+        template = REVIEW.replace("Claude", proposer)
+        if market == "US" and self.codex.cfg.primary:
+            template = template.replace("오늘 안에 1차 익절가까지 갈 힘이 있나", "목표가까지의 근거가 유효한가")
+            template += "\nSWING은 제시된 호재의 출처·지속성과 야간 갭 위험을 독립적으로 확인한 경우만 승인하라."
+        return template.format(market=MARKET_NAME[market], phase=phase, now=now_kst().strftime("%Y-%m-%d %H:%M"),
                              tools=TOOLS_HINT, web="와 웹 검색" if self.codex.cfg.web_search else "", timeout=timeout,
                              principles=self.principles(market), summary=summary or "-",
                              proposals=json.dumps(proposals, ensure_ascii=False, indent=1),

@@ -558,7 +558,11 @@ class TossBroker:
         mk = pos.market
         if pos.code in self.pending:
             raise TossError(f"{pos.code} 일반 주문 확인 후 보호 수량 재계산 필요")
-        exp = (now_kst().date() + timedelta(days=expire_days)).isoformat()
+        expiry = now_kst().date() + timedelta(days=expire_days)
+        if pos.carry_until_day:
+            # 미국 현지 거래일의 마감은 한국에서 다음 달력일이다.
+            expiry = max(expiry, datetime.fromisoformat(pos.carry_until_day).date() + timedelta(days=2))
+        exp = expiry.isoformat()
         sl = stop_limit(pos, slip)
         made = []
         try:

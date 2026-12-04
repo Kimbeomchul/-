@@ -297,7 +297,7 @@ def plan_buy(req: dict, q: Quote, sleeve: SleeveState, scfg: SleeveConfig, uf: U
     day = sleeve.day_pct(prices)
     if day <= -scfg.daily_loss_limit:
         return no(f"오늘 손실 {day:+.2%} → 하루 손실 한도(-{scfg.daily_loss_limit:.0%}) 도달")
-    if sleeve.active_count() >= scfg.max_positions:
+    if not scfg.has_slot(sleeve.active_count()):
         return no(f"동시 보유 {scfg.max_positions}종목 꽉 참")
     if q.price <= 0:
         return no("현재가 없음")

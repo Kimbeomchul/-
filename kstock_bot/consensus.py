@@ -153,6 +153,6 @@ def apply_review(proposals: List[dict], reviews, proposer="Claude", reviewer="Co
                          valid_min=a.get("valid_min"))
             out.append(m)
         else:
-            out.append(dict(a, reason=f"{a.get('reason', '')} / {reviewer} 승인: {why}"))
+            out.append(dict(a, reviewed_by=reviewer, reason=f"{a.get('reason', '')} / {reviewer} 승인: {why}"))
         notes.append(f"{act} {sym}: {reviewer} 승인 ✅" + (f" ({why})" if why else ""))
     return out, notes

@@ -142,6 +142,9 @@ class SessionClock:
                 return "after", s
         return None
 
+    def next_session(self, session: Session, now: datetime) -> Optional[Session]:
+        return next((s for s in self._sessions(session.market, now) if s.open >= session.close), None)
+
     def open_now(self, market: str, now: datetime = None) -> Optional[Session]:
         now = now or now_kst()
         s = self.session(market, now)

@@ -45,9 +45,9 @@ def test_existing_managed_exposure_reduces_capacity():
     assert not plan.ok
 
 
-@pytest.mark.parametrize("timed_exit", [False, True])
-def test_full_trade_reprices_from_fill_and_reviews_after_restart(tmp_path, monkeypatch, timed_exit):
-    at = datetime(2026, 12, 3, 23, 50)
+@pytest.mark.parametrize("exit_case", ["target", "close", "overnight"])
+def test_full_trade_reprices_from_fill_and_reviews_after_restart(tmp_path, monkeypatch, exit_case):
+    at = datetime(2026, 12, 4, 23, 50)
     clock = VirtualClock(at)
     with clock:
         cfg = config()
@@ -74,20 +74,52 @@ def test_full_trade_reprices_from_fill_and_reviews_after_restart(tmp_path, monke
         pos = bot.sleeve("US").positions["DMOA"]
         assert pos.net_target == 0.02 and pos.initial_qty == pos.qty
         paid = pos.cost_basis * pos.qty
-        if timed_exit:
+        if exit_case != "target":
             px[0] = pos.entry * 0.999
             clock.t += timedelta(minutes=15)
         else:
             px[0] = pos.tp1
             clock.t += timedelta(seconds=4)
         bot.monitor("US")
+        if exit_case != "target":
+            assert "DMOA" in bot.sleeve("US").positions
+            today = bot.clock.open_now("US", clock.t)
+            if exit_case == "overnight":
+                from kstock_bot.consensus import apply_review
+
+                proposal = {"action": "SWING", "symbol": "DMOA", "catalyst": "공급 계약", "source": "기업 공시"}
+                approved, _ = apply_review([proposal], [dict(proposal, approve=True)], "Codex", "Claude")
+                assert "시간" in bot.swing("US", "DMOA", "", True, approved[0])
+                clock.t = today.close - timedelta(minutes=20)
+                assert "미승인" in bot.swing("US", "DMOA", "", True, proposal)
+                assert "미승인" in bot.swing("US", "DMOA", "", True, dict(approved[0], source=""))
+                assert "일정" in bot.swing("US", "DMOA", "", True, approved[0])
+                monday_open, monday_close = today.open + timedelta(days=3), today.close + timedelta(days=3)
+                calendar = bot.m.calendar("US")
+                calendar["nextBusinessDay"] = {"date": "2026-12-07", "regularMarket": {
+                    "startTime": monday_open.isoformat(), "endTime": monday_close.isoformat()}}
+                monkeypatch.setattr(bot.m, "calendar", lambda market: calendar)
+                bot.clock._cache.clear()
+                assert "보유 승인" in bot.swing("US", "DMOA", "", True, approved[0])
+                bot.state = BotState.load(bot.state_path)
+                pos = bot.sleeve("US").positions["DMOA"]
+                assert pos.carry_until_day == "2026-12-07" and pos.guard == "paper"
+                bot.force_exit("US", session_day=today.day)
+                assert pos.code in bot.sleeve("US").positions
+                clock.t = monday_close - timedelta(minutes=10)
+                bot.tick(clock.t)
+            else:
+                clock.t = today.close - timedelta(minutes=10)
+                bot.tick(clock.t)
         assert "DMOA" not in bot.sleeve("US").positions
         review = Journal(tmp_path).recent["US"][-1]
         pnl = bot.broker.cash("US") - 2000
         assert review["net_pnl"] == pytest.approx(pnl, abs=0.005)
         assert review["net_return"] == pytest.approx(pnl / paid, abs=0.000005)
-        if timed_exit:
-            assert pnl < 0 and "15분" in review["exit"]
+        if exit_case == "overnight":
+            assert "익일 보유 기한 종료" in review["exit"] and "기업 공시" in review["carry_reason"]
+        elif exit_case == "close":
+            assert pnl < 0 and "마감 정리" in review["exit"]
         else:
             assert pnl >= paid * 0.02
 
@@ -188,9 +220,9 @@ def test_us_fund_never_enters(tmp_path, monkeypatch, symbol, kind):
         assert not bot.broker.holdings()
 
 
-def test_astra_max_and_per_symbol_stop():
+def test_astra_medium_and_per_symbol_stop():
     cfg = config()
-    assert (cfg.codex.model, cfg.codex.effort) == ("gpt-6.2-astra", "max")
+    assert (cfg.codex.model, cfg.codex.effort) == ("gpt-6.2-astra", "medium")
     assert cfg.scanner("US").every_sec == 15 and cfg.scanner("KR").every_sec == 30
     def buy(stop):
         return plan_buy(dict(BUY, stop=stop), quote(), SleeveState("US"), cfg.us,
@@ -230,3 +262,16 @@ def test_ai_direct_buy_requires_recent_volume_and_turnover(tmp_path, monkeypatch
         assert "거래량" in bot.plan_buy(BUY).reason
         q.volume_ratio_3m, q.turnover_3m = 2, 100
         assert "거래대금" in bot.plan_buy(BUY).reason
+
+
+def test_us_regular_entries_use_remaining_risk_after_two_holdings():
+    cfg, sleeve = config(), SleeveState("US")
+    for symbol in ("AAA", "BBB"):
+        sleeve.positions[symbol] = Position(symbol, symbol, 10, 1, 9.8, 10.23, 10.23, "", market="US")
+    def third(risk):
+        return plan_buy(dict(BUY, risk=risk), quote(), sleeve, cfg.us, cfg.us_filter, 2000, 1980, {}, .001)
+    assert third("normal").ok
+    sleeve.positions["AAA"].risk = "very_high"
+    assert not third("very_high").ok
+    sleeve.positions["BBB"].qty = 100
+    assert not third("normal").ok

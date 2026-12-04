@@ -56,3 +56,24 @@ def test_same_bar_stop_first_and_costs(low, high, expected):
     day = (t, t + replay.MINUTE, [], {"AAA": {t: bar}}, 0)
     trades, unresolved = replay.simulate(day, {t: [("AAA", 10)]}, 2000, replay.BASELINE, cfg)
     assert unresolved == 0 and len(trades) == 1 and trades[0][1] * expected > 0
+
+
+def test_longer_intraday_replay_and_close_deadline():
+    cfg = apply_scalp(Config())
+    start = datetime(2026, 12, 4, 23, 50)
+    end = start + 50 * replay.MINUTE
+    bars = {}
+    for i in range(50):
+        t = start + i * replay.MINUTE
+        bars[t] = Candle(t, 10, 11 if i == 20 else 10, 10, 10, 10000)
+    day = (start, end, [], {"AAA": bars}, 0)
+    entries = {start: [("AAA", 10)]}
+    current = replay.allocations(cfg)[-1]
+    def result(allocation):
+        trades, unresolved = replay.simulate(day, entries, 2000, allocation, cfg)
+        assert not unresolved and len(trades) == 1
+        return trades[0]
+    assert result(replay.BASELINE)[0] == start + 15 * replay.MINUTE
+    assert result(current)[0] == start + 20 * replay.MINUTE
+    bars[start + 20 * replay.MINUTE].high = 10
+    assert result(current)[0] == end - cfg.us_filter.exit_before_close_min * replay.MINUTE

@@ -80,6 +80,8 @@ class Position:
     seen: list = field(default_factory=list)     # 이미 장부에 반영한 체결 주문 ID
     session: str = ""              # "" 정규장 / "day" 미장 데이마켓 / "pre" 미장 프리마켓 / "after" 국장 애프터마켓 에서 산 종목
 
+    carry_until_day: str = ""   # 승인된 미장 마지막 거래일 (현지 날짜)
+    carry_reason: str = ""
     net_target: float = 0.0
     initial_qty: int = 0
     review_scope: str = ""

@@ -5,6 +5,7 @@
 (모의투자 --test 는 시작 가상 잔고만 아래 PaperConfig 에서 정함)
 """
 from dataclasses import dataclass, field, replace
+from typing import Optional
 
 
 @dataclass
@@ -13,7 +14,7 @@ class SleeveConfig:
     market: str = "KR"
     use_pct: float = 1.0                  # 이 통화 잔고 중 봇이 쓸 비율 (1.0 = 전부, 0.5 = 절반만)
     risk_per_trade: float = 0.01          # 1회 최대 손실 = 운용 자금의 1% ('보통' 위험 등급 기준)
-    max_positions: int = 4                # 동시 보유 최대 종목 수
+    max_positions: Optional[int] = 4      # None이면 비중·위험 예산으로만 수량 제한
     max_open_risk: float = 0.025          # 보유 중인 모든 종목이 동시에 손절돼도 운용 자금의 2.5% 이내
     daily_loss_limit: float = 0.02        # (오늘 시작 자금 대비) -2% 도달 → 그날 신규 진입 중단 (손실 최소화)
     daily_target: float = 0.02            # 하루 목표 +2% (전체 시드 = 원화+달러 합산 기준)
@@ -50,6 +51,9 @@ class SleeveConfig:
         "high": (0.5, 0.25),
         "very_high": (0.25, 0.15),
     })
+
+    def has_slot(self, held_count: int) -> bool:
+        return self.max_positions is None or held_count < self.max_positions
 
 
 def kr_sleeve() -> SleeveConfig:
@@ -125,6 +129,7 @@ class CodexConfig:
     enabled: bool = True                  # 설치돼 있으면 사용 (--no-codex 로 끔)
     model: str = ""                       # 빈 값 = Codex 기본 모델 (ChatGPT 플랜 기본값)
     effort: str = "medium"                # model_reasoning_effort
+    service_tier: str = ""                # Codex CLI 서비스 등급 (priority = Fast)
     timeout: int = 300
     web_search: bool = True               # codex --search
 
@@ -246,12 +251,13 @@ def apply_scalp(cfg: "Config") -> "Config":
         s.tiers = {"a_grade": (1.5, 0.35), "normal": (1.0, 0.30), "high": (0.6, 0.20), "very_high": (0.4, 0.15)}
     us = cfg.us
     us.net_target, us.max_exposure_pct, us.sell_levy = 0.02, 0.50, 0.0000278
-    us.max_positions, us.risk_per_trade, us.max_open_risk = 2, 0.005, 0.0075
+    us.max_positions, us.risk_per_trade, us.max_open_risk = None, 0.005, 0.0075
     us.min_notional = us.min_notional_pct = 0.0
     us.tiers = {"a_grade": (1.2, 0.35), "normal": (1.0, 0.30), "high": (0.6, 0.15), "very_high": (0.3, 0.08)}
     us.entry_wait_sec = 5
     cfg.codex.primary = True
-    cfg.codex.model, cfg.codex.effort = "gpt-6.2-astra", "max"
+    cfg.codex.model, cfg.codex.effort = "gpt-6.2-astra", "medium"
+    cfg.codex.service_tier = "priority"
     cfg.us.min_stop_pct = 0.01
     cfg.us_cycle_min = 5
     g = cfg.guard

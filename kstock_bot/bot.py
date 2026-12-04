@@ -6,7 +6,7 @@
   1차 익절 체결     남은 물량 손절가를 본전으로 올려서 다시 걸기
   10~15초마다       체결 확인 · 오늘 손익 · 손실 한도/목표 확인
   국장 15:00        Claude 마감 판단 (정리 vs 스윙)  →  15:15 당일 포지션 정리
-  미장 마감 10분 전  전부 정리 (오버나이트 안 함)
+  미장 마감 10분 전  당일 및 승인 기한 만료 포지션 정리
 
 모의(--test)와 실거래는 '브로커'만 다르다. 시세·판단·위험 규칙은 같다.
 """
@@ -552,8 +552,8 @@ class Bot:
     def rules_text(self, market: str) -> str:
         s = self.cfg.sleeve(market)
         if s.net_target:
-            return (f"미국 정규장 초단타. 수수료 포함 매수 원가 대비 예상 매도비용 차감 후 +{s.net_target:.1%} 전량 지정가 익절. "
-                    f"15분 이내 당일 청산, 동시 {s.max_positions}종목. 좁은 호가와 충분한 거래대금, 가까운 손절 자리가 "
+            return (f"미국 정규장 단타. 수수료 포함 매수 원가 대비 예상 매도비용 차감 후 +{s.net_target:.1%} 전량 지정가 익절. "
+                    f"종목 수는 현금·비중·합산 위험 예산으로 정한다. 마감에는 호재 근거와 출처가 확인된 종목의 익일 보유를 심사한다. 좁은 호가와 충분한 거래대금, 가까운 손절 자리가 "
                     "있는 개별주만 검증하라. 종목별 직전 분봉 저점·변동성과 무효화 가격을 근거로 stop을 제안하라. 미리 검증한 조건부 돌파 계획을 우선하라.")
         mode = ("[초단타 모드] 변동성 큰 종목 여러 개를 소액씩 5~30분 짧게: 1R 에서 절반 익절·2차 익절 2R, 1차 익절 뒤 손절가는 "
                 "최근 3분 저점 따라 바짝. 지금 터지는 종목을 넓게 보고 조건부 계획(plans)을 최대 8개까지 적극적으로 걸어라. "
@@ -587,7 +587,7 @@ class Bot:
         return {"symbol": p.code, "name": p.name, "qty": p.qty, "entry": p.entry, "price": price,
                 "pnl_pct": round(price / p.entry - 1, 4) if price and p.entry else None,
                 "stop": p.stop, "tp1": p.tp1, "tp1_done": p.tp1_done, "tp2": p.tp2, "risk": p.risk,
-                "mode": p.mode, "opened": p.opened, "auto_exit": p.guard}
+                "mode": p.mode, "carry_until_day": p.carry_until_day, "carry_reason": p.carry_reason, "opened": p.opened, "auto_exit": p.guard}
 
     def account_view(self, markets=None) -> dict:
         out = {}
@@ -612,8 +612,8 @@ class Bot:
                           "target": scfg.daily_target, "target_hit": sl.target_hit,
                           "loss_limit": -scfg.daily_loss_limit, "entries": sl.entries_today,
                           "stopped_symbols": sl.stopped_today},
-                "can_buy": (ok and not sl.halted and sl.active_count() < scfg.max_positions),
-                "why_not": sl.halted or why or ("보유 종목 수 꽉 참" if sl.active_count() >= scfg.max_positions else ""),
+                "can_buy": (ok and not sl.halted and scfg.has_slot(sl.active_count())),
+                "why_not": sl.halted or why or ("보유 종목 수 꽉 참" if not scfg.has_slot(sl.active_count()) else ""),
                 "total_assets_usd": sl.account_base_usd if mk == "US" else None,
                 "daily_goal_usd": sl.account_base_usd * scfg.daily_target if mk == "US" else None,
                 "risk_per_trade": {t: round(budget * scfg.risk_per_trade * v[0], 2) for t, v in scfg.tiers.items()},
@@ -815,7 +815,7 @@ class Bot:
             return
         kind, market, res, err = self._job_result
         self._job_result, self._job = None, None
-        if self.cfg.codex.primary and kind in ("scan", "quick", "cycle") and _time.monotonic() - self._job_started > 75:
+        if self.cfg.codex.primary and kind in ("scan", "quick", "cycle", "closing") and _time.monotonic() - self._job_started > 75:
             self.notify.send("판단 시세가 75초 이상 경과하여 폐기", push=False)
             return
         if err:
@@ -1089,7 +1089,8 @@ class Bot:
             self._save()
             return results
         d = res.data
-        acts = [a for a in (d.get("actions") or [])[:6] if isinstance(a, dict) and str(a.get("symbol", "")).strip()]
+        actions = d.get("actions") or []
+        acts = [a for a in (actions if closing else actions[:6]) if isinstance(a, dict) and str(a.get("symbol", "")).strip()]
         names = self.names([str(a["symbol"]).strip().upper() if market == "US" else str(a["symbol"]).strip()
                             for a in acts])
         with self.lock:
@@ -1122,7 +1123,7 @@ class Bot:
                     elif act == "ADJUST":
                         results.append(f"{tag}: {self.adjust(market, sym, a, why)}")
                     elif act == "SWING":
-                        results.append(f"{tag}: {self.swing(market, sym, why, closing)}")
+                        results.append(f"{tag}: {self.swing(market, sym, why, closing, a)}")
                     else:
                         results.append(f"{tag}: 모르는 동작")
                 except Exception as e:
@@ -1279,7 +1280,7 @@ class Bot:
             minutes = int((now_kst() - opened).total_seconds() / 60) if opened else None
             review = {"symbol": code, "reason": p.reason[:140], "exit": label, "hold_min": minutes,
                       "net_return": round(net / invested, 5), "net_pnl": round(net, 2),
-                      "target": p.net_target}
+                      "target": p.net_target, "carry_until_day": p.carry_until_day, "carry_reason": p.carry_reason}
             if p.review_scope:
                 review["scope"] = p.review_scope
             msg += (f"\n거래 복기 · {p.initial_qty}주 · {minutes}분 보유 {p.review_scope}"
@@ -1412,23 +1413,47 @@ class Bot:
         self.notify.send(f"🔧 [{MK_NAME[market]}] {p.name}({code}) {txt} · {why}")
         return txt + (f" ({'; '.join(notes)})" if notes else "")
 
-    def swing(self, market: str, code: str, why: str, closing: bool) -> str:
+    def swing(self, market: str, code: str, why: str, closing: bool, proposal: dict = None) -> str:
         p = self.sleeve(market).positions.get(code)
         if not p:
             return "보유 안 함"
         if p.mode == "KEEP":
             return "원래 보유 종목(KEEP)은 이미 당일 정리 안 함"
-        if p.net_target or code == "114800":
+        if code == "114800":
             return "순익 단타는 당일 청산"
         if not closing:
             return "다음 날로 넘길지는 마감 판단 때만"
+        if p.net_target:
+            proposal = proposal or {}
+            catalyst, source = (str(proposal.get(k) or "").strip() for k in ("catalyst", "source"))
+            if p.mode != "DAY" or proposal.get("reviewed_by") != "Claude" or not catalyst or not source:
+                return "익일 보유 미승인 (당일 종목·호재·출처·Claude 승인 필요)"
+            now = now_kst()
+            session = self.clock.open_now(market, now)
+            if not session or not (self.cfg.us_filter.exit_before_close_min < session.minutes_to_close(now)
+                                   <= self.cfg.us_filter.closing_review_before_min):
+                return "익일 보유 마감 심사 시간 종료"
+            following = self.clock.next_session(session, now)
+            if not following or not following.day or self.clock.source.get(market) != "토스 장 운영 정보":
+                return "다음 정규장 일정 확인 대기"
+            if code in getattr(self.broker, "pending", {}) or p.guard not in ("paper", "server"):
+                return "보호주문 확인 대기"
+            days = (following.close.date() - now.date()).days + 1
+            self.reprotect(market, code, days)
+            if p.guard not in ("paper", "server") or sum(g["qty"] for g in p.orders) != p.qty:
+                return "익일 보호주문 등록 실패 · 당일 정리 대상"
+            p.mode, p.carry_until_day = "SWING", following.day
+            p.carry_reason = f"{catalyst} · {source}"[:500]
+            self._save()
+            self.notify.send(f"🌙 {code} 익일 보유 승인 · {following.day} 정규장 마감 전까지\n{p.carry_reason}")
+            return "다음 거래일까지 보유 승인"
         return self._carry(market, code, f"AI 판단: {why}")
 
     def _carry(self, market: str, code: str, why: str) -> str:
         """오늘 안 팔고 다음 날로 (손절·익절 주문은 그대로 서버에, 최대 N 거래일)."""
         p = self.sleeve(market).positions.get(code)
         if p and p.net_target:
-            return "순익 단타는 당일 청산"
+            return "익일 보유는 호재 검증과 마감 승인 필요"
         if not p or p.mode != "DAY":
             return "이미 다음 날로 넘김" if p else "보유 안 함"
         p.mode = "SWING"
@@ -1465,9 +1490,6 @@ class Bot:
                         if self.broker.protect(p, scfg.stop_limit_slip, 1):
                             self.notify.send(f"✅ {p.name}({code}) 서버 조건주문 등록 성공 → 토스가 손절·익절 처리")
                 p = sleeve.positions.get(code)
-                if p and p.net_target and now >= datetime.fromisoformat(p.opened) + timedelta(minutes=15):
-                    self.exit_position(market, code, "단타 15분 시간 청산")
-                    continue
                 if p and p.tp1_done and self.cfg.guard.trail and price > 0:
                     try:
                         self._trail(market, code, p, price, now)
@@ -1572,7 +1594,10 @@ class Bot:
             opened = parse_stamp(p.opened)
             first = min(t for t in (s.day_open, s.pre_open, s.open) if t)            # 데이·프리마켓 매수는 그날 것
             old = opened is not None and opened < first - timedelta(hours=1)
-            if p.mode == "DAY" and old:
+            if p.carry_until_day:
+                if s.day > p.carry_until_day:
+                    self.exit_position(market, code, "익일 보유 기한 경과")
+            elif p.mode == "DAY" and old:
                 self.exit_position(market, code, "이전 장에서 남은 당일 포지션 정리")
             elif p.mode == "SWING" and p.swing_days >= self.cfg.swing.max_hold_days:
                 self.exit_position(market, code, f"스윙 {p.swing_days}일 보유 기한")
@@ -1582,19 +1607,20 @@ class Bot:
                 elif self.broker.real:
                     self.reprotect(market, code, 8)                      # 서버 조건주문 만료일 연장
 
-    def force_exit(self, market: str, swing_too: bool = False, only: str = None) -> None:
+    def force_exit(self, market: str, swing_too: bool = False, only: str = None, session_day: str = "") -> None:
         """마감 정리: 수익 중이면 판다 (당일 판매). 손실 중이면 손해 보고 팔지 않고 다음 날로 (손절가는 그대로)."""
         prices = self.prices(market)
         for code, p in list(self.sleeve(market).positions.items()):
             if only and p.session != only:
                 continue
-            if not (p.mode == "DAY" or (swing_too and p.mode == "SWING")):
+            due = bool(p.carry_until_day and p.carry_until_day <= session_day)
+            if not (p.mode == "DAY" or due or (swing_too and p.mode == "SWING")):
                 continue
             price = prices.get(code) or 0
             if price and price < p.entry * 1.002 and p.mode == "DAY" and not p.net_target and code != "114800":
                 self._carry(market, code, "마감 전 손실 중 → 손해 보고 팔지 않음 (손절가에 닿으면 그때 정리)")
             else:
-                self.exit_position(market, code, "당일 정리 (수익 확정)")
+                self.exit_position(market, code, "익일 보유 기한 종료" if due else "마감 정리")
 
     def _once(self, key: str) -> bool:
         if key in self.done:
@@ -1662,9 +1688,10 @@ class Bot:
                     self.start_cycle("US", closing=True)
                     continue
             if now >= exit_at:
-                if any(p.mode == "DAY" for p in sl.positions.values()) and now >= self._exit_retry.get(mk, now):
+                if any(p.mode == "DAY" or (p.carry_until_day and p.carry_until_day <= s.day)
+                       for p in sl.positions.values()) and now >= self._exit_retry.get(mk, now):
                     self._exit_retry[mk] = now + timedelta(minutes=1)     # 못 판 게 남으면 1분마다 다시
-                    self.force_exit(mk)
+                    self.force_exit(mk, session_day=s.day)
                 continue
             # 장중 판단 주기
             if not agent_ok or self._busy():
@@ -1676,7 +1703,7 @@ class Bot:
                 self.start_cycle(mk)
                 continue
             ok, _ = self.entry_window(mk, now)
-            want_entries = ok and not sl.halted and sl.active_count() < self.cfg.sleeve(mk).max_positions
+            want_entries = ok and not sl.halted and self.cfg.sleeve(mk).has_slot(sl.active_count())
             due = self.next_cycle.get(mk, now) <= now
             if want_entries and not (mk == "US" and self.cfg.us_scan and due) and self._try_signals(mk, now):          # 분봉 신호 → 바로 판단
                 continue
@@ -2032,7 +2059,7 @@ class Bot:
         mode = "⚠️ 실거래 (토스증권 실제 계좌)" if self.broker.real else "🧪 모의투자 (가짜돈, 실제 주문 없음)"
         lines = [f"🤖 주식 봇 시작 · {mode}", f"시세: {self.m.name}",
                  f"판단: {self.agent.status if self.agent else '없음'}",
-                 "전략: " + ("⚡ 초단타 (미장 최대 2종목, 총자산 비례 배분, 합산 손절 예산 0.75%)" if self.cfg.strategy == "scalp"
+                 "전략: " + ("⚡ 초단타 (미장 종목 수는 위험 예산으로 제한, 총자산 비례 배분, 합산 손절 예산 0.75%)" if self.cfg.strategy == "scalp"
                             else "🏃 이익 길게 (동시 4종목·1/3 익절·3R)") + " — 초단타 끄기: --runner"]
         for mk in self.cfg.markets:
             s = self.clock.session(mk)
