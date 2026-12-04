@@ -219,7 +219,7 @@ def test_quick_prompt(tmp_path):
     c = Council(tmp_path, Config().claude, Config().codex, None, claude_exe="x", codex_exe="y")
     p = c.cycle_prompt("KR", "신호", {"signals": [{"symbol": "900001", "name": "데모로봇", "signal": "돌파"}]},
                        "규칙", False, quick=True)
-    assert "분봉 신호 — 빠르게" in p and "데모로봇(900001): 돌파" in p and "도구는 4번 이내, 150초" in p
+    assert "분봉 신호 — 빠르게" in p and p.count('"symbol":"900001","name":"데모로봇","signal":"돌파"') == 1 and "도구는 4번 이내, 150초" in p
 
 
 def test_low_volatility_rejected_unless_big_move(tmp_path):

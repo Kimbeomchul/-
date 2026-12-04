@@ -256,7 +256,7 @@ def apply_scalp(cfg: "Config") -> "Config":
     us.tiers = {"a_grade": (1.2, 0.35), "normal": (1.0, 0.30), "high": (0.6, 0.15), "very_high": (0.3, 0.08)}
     us.entry_wait_sec = 5
     cfg.codex.primary = True
-    cfg.codex.model, cfg.codex.effort = "gpt-6.2-astra", "medium"
+    cfg.codex.model, cfg.codex.effort = "gpt-6.2-sol", "medium"
     cfg.codex.service_tier = "priority"
     cfg.us.min_stop_pct = 0.01
     cfg.us_cycle_min = 5

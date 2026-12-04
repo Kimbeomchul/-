@@ -220,9 +220,9 @@ def test_us_fund_never_enters(tmp_path, monkeypatch, symbol, kind):
         assert not bot.broker.holdings()
 
 
-def test_astra_medium_and_per_symbol_stop():
+def test_sol_medium_and_per_symbol_stop():
     cfg = config()
-    assert (cfg.codex.model, cfg.codex.effort) == ("gpt-6.2-astra", "medium")
+    assert (cfg.codex.model, cfg.codex.effort) == ("gpt-6.2-sol", "medium")
     assert cfg.scanner("US").every_sec == 15 and cfg.scanner("KR").every_sec == 30
     def buy(stop):
         return plan_buy(dict(BUY, stop=stop), quote(), SleeveState("US"), cfg.us,

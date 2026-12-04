@@ -240,7 +240,7 @@ def test_codex_proposes_and_claude_reviews_scalp_entries(setup, monkeypatch, app
     assert "Claude" in result.notes[0]
 
 
-def test_primary_scalp_invokes_astra_medium_fast(setup, monkeypatch):
+def test_primary_scalp_invokes_sol_medium_fast(setup, monkeypatch):
     from kstock_bot.config import apply_scalp
 
     _, council, *_ = setup
@@ -256,6 +256,6 @@ def test_primary_scalp_invokes_astra_medium_fast(setup, monkeypatch):
     monkeypatch.setattr(council.codex, "run", capture)
     monkeypatch.setenv("FAKE_CODEX_ANSWER", json.dumps({"actions": []}))
     assert council.cycle("US", "분봉 확인", {}, "규칙", quick=True).ok
-    assert calls[0][calls[0].index("-m") + 1] == "gpt-6.2-astra"
+    assert calls[0][calls[0].index("-m") + 1] == "gpt-6.2-sol"
     assert 'model_reasoning_effort="medium"' in calls[0]
     assert 'service_tier="priority"' in calls[0]

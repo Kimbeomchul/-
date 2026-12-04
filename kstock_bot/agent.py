@@ -65,7 +65,7 @@ BOT_DOES = """## 봇이 자동으로 하는 것 (너는 신경 안 써도 됨)
 - 규칙 위반 주문은 고쳐서 실행하거나 거절: {rules}"""
 
 ANSWER = """## 답 형식 — JSON 객체 하나만 출력 (앞뒤 설명 금지)
-{{"summary": "지금 시장 판단 한두 줄",
+{{"summary": "시장 판단 한 문장",
  "actions": [
   {{"action": "BUY", "symbol": "{ex_sym}", "limit": {ex_limit}, "stop": {ex_stop}, "tp1": {ex_tp1}, "tp2": {ex_tp2}, "risk": "normal", "reason": "근거 1~2문장 (수급·차트·뉴스 중 무엇을 보고, 손절가는 어디 아래인지)"}},
   {{"action": "SELL", "symbol": "보유 종목", "reason": "지금 바로 전량 매도해야 하는 이유"}},
@@ -146,8 +146,7 @@ DEEP = """## 지금은 정규장 밖 ({session}) — 깐깐하게 분석해라
 가장 좋은 1종목만 고른다. 검토한 종목과 탈락 이유는 pass 에 적어라. 도구는 10번 이내.
 """
 QUICK = """## 분봉 신호 — 빠르게 판단해라 (지금 바로 살지)
-봇의 분봉 스캐너가 방금 아래 종목에서 신호를 잡았다:
-{signals}
+스냅샷의 signals에 방금 감지한 종목과 분봉 신호가 있다.
 - 이 종목들만 본다. candles(1m) 로 신호가 진짜인지(거래량 실린 돌파·VWAP 재돌파), 손절 자리(신호 직전 눌림 저점)가 가까운지 확인.
   국장은 investor_flows(수급)나 news, 미장은 orderbook(호가 차이) 중 하나만 더 봐라.{ext}
 - 도구는 4번 이내, {timeout}초 안에 끝내라. 맞으면 바로 BUY (지정가는 현재가 근처), 아니면 pass 에 이유 한 줄.
@@ -541,10 +540,9 @@ class Council:
                                valid_min=5 if market == "US" and self.codex.cfg.primary else 30,
                                max_valid=5 if market == "US" and self.codex.cfg.primary else 60)
         if quick:
-            sig = "\n".join(f"- {x.get('name') or ''}({x['symbol']}): {x['signal']}" for x in snapshot.get("signals", []))
             ext = (f"\n  지금은 정규장 밖({ {'day': '미장 데이마켓', 'pre': '미장 프리마켓', 'after': '국장 애프터마켓'}.get(deep, deep)})"
                    " → 거래가 적으니 호가 차이·체결은 꼭 확인." if deep else "")
-            answer = QUICK.format(signals=sig or "-", ext=ext, timeout=timeout) + "\n" + answer
+            answer = QUICK.format(ext=ext, timeout=timeout) + "\n" + answer
         elif deep:
             answer = DEEP.format(session={"day": "미장 데이마켓", "pre": "미장 프리마켓", "after": "국장 애프터마켓"}.get(deep, deep),
                                  extra=DEEP_EXTRA.get(deep, "")) + "\n" + answer
@@ -648,7 +646,7 @@ class Council:
         return template.format(market=MARKET_NAME[market], phase=phase, now=now_kst().strftime("%Y-%m-%d %H:%M"),
                              tools=TOOLS_HINT, web="와 웹 검색" if self.codex.cfg.web_search else "", timeout=timeout,
                              principles=self.principles(market), summary=summary or "-",
-                             proposals=json.dumps(proposals, ensure_ascii=False, indent=1),
+                             proposals=json.dumps(proposals, ensure_ascii=False, separators=(",", ":")),
                              snapshot=json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"), default=str),
                              rules=f"- 봇 규칙: {rules}", seen=seen or "-", unseen=unseen or "-")
 
