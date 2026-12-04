@@ -472,3 +472,20 @@ def test_volatile_stock_gets_wider_stop_but_same_money_at_risk(tmp_path):
         bot.quote_facts = lambda sym: Quote(**base, atr5_pct=0.004)                 # 조용한 종목은 기본 상한 3.5%
         p2 = bot.plan_buy(req)
         assert p2.ok and p2.stop > 9_600
+
+
+def test_scalp_preset_many_small_positions_capped_total_risk(tmp_path):
+    from kstock_bot.config import apply_scalp
+    from kstock_bot.risk import Quote
+    cfg = apply_scalp(Config())
+    assert cfg.strategy == "scalp" and cfg.kr.max_positions == 8 and cfg.kr.max_open_risk == 0.03
+    assert cfg.kr.tp1_fraction == 0.5 and cfg.kr.min_reward_r == 2.0 and cfg.scan.every_sec == 30
+    clock = VirtualClock(at(10, 0))
+    with clock:
+        bot = make_demo_bot(tmp_path / "h", clock, DAY, cfg=cfg)
+        bot.tick(at(9, 59))
+        bot.quote_facts = lambda sym: Quote(price=10_000.0, prev_close=9_900.0, atr_pct=0.05, dollar_volume=1e11,
+                                            spread_pct=0.001, market_cap=5e12)
+        p = bot.plan_buy({"symbol": "900005", "limit": 10_000, "stop": 9_800, "tp1": 10_200, "tp2": 10_400})
+        assert p.ok and p.risk_amount <= 2_000_000 * 0.006 + 1 and p.tp2 >= 10_400 and p.tp1_qty == p.qty // 2
+        assert "[초단타 모드]" in bot.rules_text("KR")
