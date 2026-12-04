@@ -324,6 +324,14 @@ class Bot:
         except Exception:
             pass
         try:
+            bars = self.m.minutes(symbol, 60)
+            groups = [bars[i:i + 5] for i in range(0, len(bars) - 4, 5)]
+            rng = [(max(c.high for c in g) - min(c.low for c in g)) / g[-1].close for g in groups if g[-1].close]
+            if len(rng) >= 4:
+                q.atr5_pct = sum(rng) / len(rng)
+        except Exception:
+            pass
+        try:
             s = self.clock.open_now(mk)
             if s and self.cfg.guard.vwap_check:
                 n = int(s.minutes_since_open(now_kst())) + 2
@@ -387,6 +395,15 @@ class Bot:
         level, rtxt = self.regime(mk, now)
         if level == "weak":                    # 장 분위기 약함 → 한 단계 위험하게 보고 수량 절반
             req = dict(req, risk=max_tier(req.get("risk"), "high"))
+        extra = []
+        if q.market_cap and q.market_cap < scfg.small_cap and (q.change or 0) >= 0.05:
+            req = dict(req, risk=max_tier(req.get("risk"), "high"))      # 중소형 급등주 → 최소 '위험'(소액)
+            extra.append("중소형 급등주 → 최소 '위험' 등급 (소액)")
+        if q.atr5_pct:                         # 변동성 큰 종목: 손절폭 상한을 넓힘 (수량이 줄어 잃는 돈은 같음)
+            cap = min(scfg.vol_max_stop_pct, max(scfg.max_stop_pct, q.atr5_pct * scfg.vol_stop_mult))
+            if cap > scfg.max_stop_pct:
+                scfg = dataclasses.replace(scfg, max_stop_pct=cap)
+                extra.append(f"5분봉 진폭 {q.atr5_pct:.1%} → 손절폭 상한 {cap:.1%} (수량 줄여 손실 금액은 동일)")
         plan = plan_buy(req, q, sleeve, scfg, uf, budget, cash, prices, self.fee(mk), self.entry_window(mk, now))
         if plan.ok:
             why = self._entry_check(mk, q, plan)
@@ -394,6 +411,7 @@ class Bot:
                 return BuyPlan(False, why, symbol=sym, market=mk)
             if level == "weak":
                 plan.notes.append(f"장 분위기 약함 ({rtxt}) → 수량 절반")
+            plan.notes += extra
             if q.book_ratio is not None:
                 plan.notes.append(f"호가 잔량 매수/매도 {q.book_ratio:.2f}배")
         if ext and plan.ok:
@@ -540,16 +558,48 @@ class Bot:
         for s, x in rows.items():
             i = info.get(s, {})
             x["name"] = i.get("name", "")
-            if market == "US" and i.get("shares") and x.get("price"):
-                x["mcap_musd"] = round(i["shares"] * x["price"] / 1e6)
+            if i.get("shares") and x.get("price"):
+                x["_mcap"] = i["shares"] * x["price"]
+                if market == "US":
+                    x["mcap_musd"] = round(x["_mcap"] / 1e6)
+                else:
+                    x["시총_억"] = round(x["_mcap"] / 1e8)
             if i.get("type") in ("ETF", "FOREIGN_ETF", "ETN"):
                 x["tags"].append(i["type"])
         self.seen[market].update(syms)
-        out = sorted(rows.values(), key=lambda x: (-len(x["tags"]), -(x.get("amount") or 0)))[:30]
+        scfg = self.cfg.sleeve(market)
+        rows = {s: x for s, x in rows.items() if x.get("amount") is None or x["amount"] >= scfg.min_amount}
+        for x in rows.values():
+            x["score"] = self._momentum_score(x, scfg)
+        out = sorted(rows.values(), key=lambda x: (-x["score"], -(x.get("amount") or 0)))[:30]
         if market == "KR":
-            for x in out[:15]:
+            for x in out[:20]:
                 x.update(self._kr_detail(x["symbol"], x.get("price")))
+                vr = x.get("거래량_20일평균대비")
+                if vr:
+                    x["score"] = round(x["score"] + min(vr, 6.0) - 1, 1)
+            out.sort(key=lambda x: (-x["score"], -(x.get("amount") or 0)))
+        for x in out:
+            x.pop("_mcap", None)
         return out
+
+    @staticmethod
+    def _momentum_score(x: dict, scfg) -> float:
+        """'지금 터지는 종목' 점수: 등락률 구간 · 순위 태그 · 대형주 감점 (단타 후보 순서)."""
+        chg = x.get("change") or 0.0
+        s = 0.0
+        if 0.03 <= chg <= 0.25:
+            s += 3
+        elif chg > 0.25:
+            s += 1
+        elif chg < 0:
+            s -= 2
+        for t in x.get("tags", []):
+            s += 2 if t in ("거래량상위", "상승률상위") else 1 if t == "거래대금상위" or "순매수" in t else \
+                -2 if t in ("ETF", "FOREIGN_ETF", "ETN") else -1 if "순매도" in t else 0
+        if (x.get("_mcap") or 0) >= scfg.big_cap and abs(chg) < 0.03:
+            s -= 4
+        return s
 
     def _kr_detail(self, sym: str, price: float = None) -> dict:
         """국장 후보 숫자: 거래대금·거래량 배수(20일 평균 대비)·외인/기관 순매수(오늘·5일, 억 원). 5분 캐시."""

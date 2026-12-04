@@ -29,6 +29,12 @@ class SleeveConfig:
     stop_limit_slip: float = 0.01         # 서버 손절 주문: 감시가 닿으면 감시가 -1% 지정가로 매도 (사실상 즉시 체결)
     breakeven_buffer: float = 0.003       # 1차 익절 후 손절가 = 평단 +0.3% (수수료·세금 포함 본전)
     entry_wait_sec: int = 30              # 지정가 매수 대기 시간 (안 되면 취소)
+    vol_max_stop_pct: float = 0.06        # 변동성 큰 종목(5분봉 진폭 큼)은 손절폭 상한을 여기까지 넓힘 — 대신 수량이 줄어 잃는 돈은 같음
+    vol_stop_mult: float = 3.0            # 손절폭 상한 = max(기본 상한, 5분봉 평균 진폭 × 3), 단 vol_max_stop_pct 까지
+    min_tp1_r: float = 1.0                # 1차 익절은 최소 손절폭의 1배 위 (4% 걸고 1.5% 먹는 구조 금지)
+    big_cap: float = 20e12                # 이 시총 넘는 대형주는 큰 재료(±3%) 없으면 후보 뒤로 (국장 20조)
+    min_amount: float = 30e9              # 후보 최소 오늘 거래대금 (국장 300억) — 못 파는 종목 거름
+    small_cap: float = 1e12               # 이 시총 밑 + 오늘 +5% 넘는 급등주는 최소 '위험' 등급 (소액, 국장 1조)
     min_atr_pct: float = 0.02             # 최근 10일 하루 평균 진폭이 2% 안 되는 종목(SPY·삼성전자 같은)은 단타에 안 맞아 거절
     issue_move_pct: float = 0.03          # ...단, 오늘 ±3% 넘게 움직이면 '큰 이슈'로 보고 허용
     # 위험 등급별 (손실 한도 배수, 한 종목 최대 비중)
@@ -50,6 +56,7 @@ def us_sleeve() -> SleeveConfig:
         min_stop_pct=0.02, max_stop_pct=0.07,
         min_tp1_pct=0.02, default_tp1_pct=0.025,
         max_chase_pct=0.012, stop_limit_slip=0.02, breakeven_buffer=0.004,
+        vol_max_stop_pct=0.10, big_cap=300e9, min_amount=20e6, small_cap=2e9,
     )
 
 
