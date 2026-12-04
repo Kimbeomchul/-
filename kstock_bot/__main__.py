@@ -193,7 +193,7 @@ def main() -> None:
     _utf8_console()
     _load_env_file()
     ap = argparse.ArgumentParser(description="국장·미장 매매 봇 (판단: Claude + Codex)")
-    ap.add_argument("command", nargs="?", default="run", choices=["run", "check", "status", "log", "export", "collect", "backfill"])
+    ap.add_argument("command", nargs="?", default="run", choices=["run", "check", "status", "log", "export", "collect", "backfill", "backtest"])
     ap.add_argument("--test", action="store_true", help="모의투자 (가짜돈, 실제 주문 없음)")
     ap.add_argument("--demo", action="store_true", help="키 없이 가짜 데이터로 시연")
     ap.add_argument("--market", choices=["kr", "us", "all"], default="all", help="돌릴 시장")
@@ -204,10 +204,18 @@ def main() -> None:
     ap.add_argument("--no-ext", action="store_true", help="미장 프리마켓·국장 애프터마켓 매매 끄기 (정규장만)")
     ap.add_argument("--runner", action="store_true", help="초단타 모드 끄기 → 이익 길게 가져가는 모드 (1/3 익절·3R)")
     ap.add_argument("--reset", action="store_true", help="모의투자 기록 초기화")
-    ap.add_argument("--days", type=int, default=250, help="backfill 일수")
+    ap.add_argument("--days", type=int, help="분석 또는 수집 일수")
+    ap.add_argument("--capital", type=float, default=2000, help="미장 백테스트의 세션별 시작 달러")
+    ap.add_argument("--sync", action="store_true", help="미장 백테스트 누락 분봉을 토스에서 조회")
     ap.add_argument("--top", type=int, default=200, help="collect/backfill 대상: 거래대금 상위 몇 종목")
     ap.add_argument("--home", default=str(Path.home() / "kstock_bot_data"))
     args = ap.parse_args()
+    if args.days is None:
+        args.days = 14 if args.command in ("export", "backtest") else 250
+    if args.days < 1:
+        ap.error("--days 는 1 이상이어야 합니다")
+    if args.command == "backtest" and not 0 < args.capital < float("inf"):
+        ap.error("--capital 은 양의 유한한 달러 금액이어야 합니다")
     cfg = Config()
     if args.market != "all":
         cfg.markets = (args.market.upper(),)
@@ -216,6 +224,8 @@ def main() -> None:
     if not args.runner:
         from .config import apply_scalp
         apply_scalp(cfg)
+    if args.interval and cfg.us_cycle_min:
+        cfg.us_cycle_min = cfg.claude.interval_min
     if args.no_ext:
         cfg.ext.us_daymarket = cfg.ext.us_premarket = cfg.ext.kr_aftermarket = False
 
@@ -233,9 +243,15 @@ def main() -> None:
         print(f.read_text(encoding="utf-8") if f.exists() else f"아직 기록이 없습니다 ({f})")
         return
 
+    if args.command == "backtest":
+        from .us_replay import report
+        market = _toss()[1] if args.sync else None
+        print(report(home, args.days, args.capital, market))
+        return
+
     if args.command == "export":
         from .journal import export
-        out = export(home, args.days if args.days != 250 else 14, cfg)
+        out = export(home, args.days, cfg)
         print(f"분석용 묶음을 만들었습니다: {out}\n이 파일을 Claude 에게 주고 '분석해서 고도화해줘' 라고 하면 됩니다.")
         return
 

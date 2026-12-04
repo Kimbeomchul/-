@@ -17,7 +17,7 @@ def config():
 
 
 def quote():
-    return Quote(10, prev_close=9.9, spread_pct=0.001, market_cap=5e9, dollar_volume=25e6)
+    return Quote(10, prev_close=9.9, spread_pct=0.001, market_cap=5e9, dollar_volume=25e6, volume_ratio_3m=2.1, turnover_3m=1e6)
 
 
 BUY = {"symbol": "DMOA", "limit": 10, "stop": 9.80}
@@ -29,8 +29,8 @@ def test_ratio_limits_and_round_trip_costs(budget):
     plan = plan_buy(BUY, quote(), SleeveState("US"), cfg.us, cfg.us_filter, budget, budget, {}, 0.001)
     assert plan.ok, plan.reason
     cost = plan.qty * plan.limit * 1.001
-    assert 0 < cost <= budget * 0.10
-    assert 0 < plan.risk_amount <= budget * 0.0025
+    assert 0 < cost <= budget * 0.30
+    assert 0 < plan.risk_amount <= budget * 0.005
     assert plan.tp1_qty == plan.qty
     sale = plan.qty * plan.tp1
     proceeds = sale - round(sale * (0.001 + cfg.us.sell_levy), 2)
@@ -40,8 +40,8 @@ def test_ratio_limits_and_round_trip_costs(budget):
 def test_existing_managed_exposure_reduces_capacity():
     cfg = config()
     sleeve = SleeveState("US")
-    sleeve.positions["AAPL"] = Position("AAPL", "Apple", 195, 2, 195, 200, 201, "", mode="KEEP", market="US")
-    plan = plan_buy(BUY, quote(), sleeve, cfg.us, cfg.us_filter, 2000, 1610, {}, 0.001)
+    sleeve.positions["AAPL"] = Position("AAPL", "Apple", 495, 2, 495, 500, 501, "", mode="KEEP", market="US")
+    plan = plan_buy(BUY, quote(), sleeve, cfg.us, cfg.us_filter, 2000, 1010, {}, 0.001)
     assert not plan.ok
 
 
@@ -59,7 +59,7 @@ def test_full_trade_reprices_from_fill_and_reviews_after_restart(tmp_path, monke
         monkeypatch.setattr(bot.m, "last_price", lambda symbol: px[0])
         monkeypatch.setattr(bot.m, "last_prices", lambda symbols: {s: px[0] for s in symbols})
         monkeypatch.setattr(bot.m, "minutes", lambda *args: [])
-        book = {"bid": 9.93, "ask": 9.94, "asks": [(9.94, 1)]}
+        book = {"bid": 9.93, "ask": 9.94, "asks": [(9.94, 1)], "bids": [(9.93, 1000)]}
         monkeypatch.setattr(bot.m, "orderbook", lambda symbol: book)
         plan = bot.plan_buy(BUY)
         assert plan.ok, plan.reason
@@ -117,7 +117,7 @@ def test_expired_plan_or_lost_breakout_cannot_submit(tmp_path, monkeypatch):
     with clock:
         cfg = config()
         bot = make_demo_bot(tmp_path, clock, clock.t.date(), cfg)
-        monkeypatch.setattr(bot.m, "orderbook", lambda sym: {"bid": 9.98, "ask": 10, "asks": [(10, 100)]})
+        monkeypatch.setattr(bot.m, "orderbook", lambda sym: {"bid": 9.98, "ask": 10, "asks": [(10, 100)], "bids": [(9.98, 100)]})
         plan = plan_buy(BUY, quote(), SleeveState("US"), cfg.us, cfg.us_filter, 2000, 2000, {}, 0.001)
         plan.trigger = 9.99
         assert "돌파" in bot.enter(plan, "돌파")
@@ -170,3 +170,63 @@ def test_two_runs_cannot_share_order_state(tmp_path):
             pytest.fail("a second process could write the same trading state")
     with _run_lock(tmp_path):
         assert (tmp_path / "run.lock").is_file()
+
+
+@pytest.mark.parametrize("symbol,kind", [("SOXL", "STOCK"), ("SOXS", "STOCK"), ("ABC", "FOREIGN_ETF"),
+                                          ("ABC", "ETN"), ("ABC", None)])
+def test_us_fund_never_enters(tmp_path, monkeypatch, symbol, kind):
+    clock = VirtualClock(datetime(2026, 12, 3, 23, 50))
+    with clock:
+        bot = make_demo_bot(tmp_path, clock, clock.t.date(), config())
+        monkeypatch.setattr(bot.m, "stock_info", lambda syms: {s: {"type": kind} for s in syms})
+        monkeypatch.setattr(bot.m, "rankings", lambda *args: [{"symbol": symbol, "amount": 99e6}])
+        assert not bot.candidates("US")
+        assert not bot.plan_buy(dict(BUY, symbol=symbol)).ok
+        raw = plan_buy(dict(BUY, symbol=symbol), quote(), SleeveState("US"), bot.cfg.us,
+                       bot.cfg.us_filter, 2000, 2000, {}, 0.001)
+        assert raw.ok and "개별주" in bot.enter(raw, "돌파")
+        assert not bot.broker.holdings()
+
+
+def test_astra_max_and_per_symbol_stop():
+    cfg = config()
+    assert (cfg.codex.model, cfg.codex.effort) == ("gpt-6.2-astra", "max")
+    assert cfg.scanner("US").every_sec == 15 and cfg.scanner("KR").every_sec == 30
+    def buy(stop):
+        return plan_buy(dict(BUY, stop=stop), quote(), SleeveState("US"), cfg.us,
+                        cfg.us_filter, 2000, 2000, {}, 0.001)
+    narrow, wide = buy(9.88), buy(9.55)
+    assert narrow.ok and wide.ok and (narrow.stop, wide.stop) == (9.88, 9.55)
+    assert narrow.qty > wide.qty
+    assert not buy(9).ok
+
+
+def test_allocation_combines_reserved_stop_risk_and_total_account(tmp_path, monkeypatch):
+    cfg = config()
+    clock = VirtualClock(datetime(2026, 12, 3, 23, 50))
+    with clock:
+        bot = make_demo_bot(tmp_path, clock, clock.t.date(), cfg)
+        monkeypatch.setattr(bot.broker, "cash", lambda mk: 1400000 if mk == "KR" else 2000)
+        monkeypatch.setattr(bot.broker, "positions", lambda mk: {} if mk == "KR" else {"MSFT": {"qty": 2, "price": 500}})
+        monkeypatch.setattr(bot, "fx", lambda: 1400.)
+        assert bot._account_base() == 4000
+        sl = bot.sleeve("US")
+        sl.realized_today = 80
+        assert bot.total_day_pct() == pytest.approx(.02)
+        sl.positions["XYZ"] = Position("XYZ", "X", 10, 24, 9.80, 10.23, 10.23, "", cost_basis=10.01, market="US")
+        second = plan_buy(BUY, quote(), sl, cfg.us, cfg.us_filter, 2000, 1760, {}, .001)
+        assert second.ok and second.risk_amount <= 5.1
+        assert second.notional < 125
+
+
+def test_ai_direct_buy_requires_recent_volume_and_turnover(tmp_path, monkeypatch):
+    clock = VirtualClock(datetime(2026, 12, 3, 23, 50))
+    with clock:
+        bot = make_demo_bot(tmp_path, clock, clock.t.date(), config())
+        q = quote()
+        monkeypatch.setattr(bot, "quote_facts", lambda sym: q)
+        monkeypatch.setattr(bot, "regime", lambda *args: ("ok", ""))
+        q.volume_ratio_3m = None
+        assert "거래량" in bot.plan_buy(BUY).reason
+        q.volume_ratio_3m, q.turnover_3m = 2, 100
+        assert "거래대금" in bot.plan_buy(BUY).reason

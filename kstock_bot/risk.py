@@ -57,6 +57,9 @@ class SleeveState:
     market: str = "KR"
     day: str = ""                       # 현재 세션 거래일 (시장 현지 날짜)
     start_budget: float = 0.0           # 오늘 세션 시작 때 운용 자금 (해당 통화)
+    account_base_usd: float = 0.0
+    base_fx: float = 0.0
+    opening_pnl: float = 0.0
     realized_today: float = 0.0
     target_hit: bool = False            # 오늘 +1% 달성한 적 있음
     halted: str = ""                    # 오늘 신규 진입 중단 사유
@@ -69,6 +72,7 @@ class SleeveState:
     def new_day(self, day: str, budget: float) -> None:
         if day == self.day:
             return
+        self.account_base_usd = self.base_fx = self.opening_pnl = 0.0
         self.day, self.start_budget = day, budget
         self.realized_today, self.target_hit, self.halted = 0.0, False, ""
         self.stopped_today, self.entries_today = [], 0
@@ -175,6 +179,8 @@ class Quote:
     prev_high: Optional[float] = None           # 전일 고가
     vwap: Optional[float] = None                # 오늘 정규장 VWAP
     book_ratio: Optional[float] = None          # 호가 매수잔량 / 매도잔량 (상위 5호가)
+    volume_ratio_3m: Optional[float] = None
+    turnover_3m: float = 0.0
     atr5_pct: Optional[float] = None            # 최근 1시간 5분봉 평균 진폭 (고가-저가)/종가
 
     @property
@@ -321,7 +327,12 @@ def plan_buy(req: dict, q: Quote, sleeve: SleeveState, scfg: SleeveConfig, uf: U
     stop = _num(req.get("stop"))
     if not stop or stop >= limit:
         return no("손절가가 없거나 매수가보다 높음")
-    dist = (limit - stop) / limit
+    if scfg.net_target:
+        stop = floor_px(mk, stop)
+        width = round((limit - stop) / limit, 10)
+        if not scfg.min_stop_pct <= width <= scfg.max_stop_pct:
+            return no(f"분석 손절폭 {width:.2%}이 허용 범위 밖")
+    dist = round((limit - stop) / limit, 10)
     if dist > scfg.max_stop_pct:
         stop = ceil_px(mk, limit * (1 - scfg.max_stop_pct))
         plan.notes.append(f"손절폭 {dist:.2%} → {scfg.max_stop_pct:.1%} 로 좁힘")
@@ -355,13 +366,19 @@ def plan_buy(req: dict, q: Quote, sleeve: SleeveState, scfg: SleeveConfig, uf: U
         plan.notes.append("오늘 목표 달성 → 수량 절반")
     room = budget * scfg.max_open_risk - sleeve.open_risk()
     held_value = sum((prices.get(c) or p.entry) * p.qty for c, p in sleeve.positions.items())
-    free = min(cash, budget * scfg.max_exposure_pct - held_value)
+    allocation = sleeve.account_base_usd * scfg.use_pct if scfg.net_target and sleeve.account_base_usd else budget
+    free = min(cash, budget - held_value, allocation * scfg.max_exposure_pct - held_value)
     loss_per_share = R
     if scfg.net_target:
-        loss_per_share = limit * (1 + fee) - stop * (1 - scfg.stop_limit_slip) * (1 - fee - scfg.sell_levy)
+        sell_factor = 1 - fee - scfg.sell_levy
+        used_risk = sum(max(0, (p.cost_basis or p.entry) -
+                        floor_px(mk, p.stop * (1 - scfg.stop_limit_slip)) * sell_factor) * p.qty
+                        for p in sleeve.positions.values())
+        room = budget * scfg.max_open_risk - used_risk
+        loss_per_share = limit * (1 + fee) - floor_px(mk, stop * (1 - scfg.stop_limit_slip)) * sell_factor
     q_risk = int(risk_amt // loss_per_share)
     q_room = int(max(0.0, room) // loss_per_share)
-    q_weight = int(budget * wcap // (limit * (1 + fee) if scfg.net_target else limit))
+    q_weight = int(allocation * wcap // (limit * (1 + fee) if scfg.net_target else limit))
     q_cash = int(max(0.0, free) // (limit * (1 + fee)))
     qty = min(q_risk, q_room, q_weight, q_cash)
     # 최소 금액: 너무 작게 사면 익절해도 수수료 빼면 남는 게 없음 → 최소 금액까지 올리되, 손실 한도는 1.5배까지만 허용

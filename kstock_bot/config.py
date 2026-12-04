@@ -4,7 +4,7 @@
 진입 금액·손실 한도·하루 목표는 모두 그 시점 잔고의 % 로 계산합니다.
 (모의투자 --test 는 시작 가상 잔고만 아래 PaperConfig 에서 정함)
 """
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 
 @dataclass
@@ -245,18 +245,22 @@ def apply_scalp(cfg: "Config") -> "Config":
         s.tp1_fraction, s.min_reward_r, s.min_tp1_r = 0.5, 2.0, 1.0
         s.tiers = {"a_grade": (1.5, 0.35), "normal": (1.0, 0.30), "high": (0.6, 0.20), "very_high": (0.4, 0.15)}
     us = cfg.us
-    us.net_target, us.max_exposure_pct, us.sell_levy = 0.02, 0.20, 0.0000278
-    us.max_positions, us.risk_per_trade = 1, 0.0025
+    us.net_target, us.max_exposure_pct, us.sell_levy = 0.02, 0.50, 0.0000278
+    us.max_positions, us.risk_per_trade, us.max_open_risk = 2, 0.005, 0.0075
     us.min_notional = us.min_notional_pct = 0.0
-    us.tiers = {tier: (min(mult, 1.0), min(weight, 0.10)) for tier, (mult, weight) in us.tiers.items()}
+    us.tiers = {"a_grade": (1.2, 0.35), "normal": (1.0, 0.30), "high": (0.6, 0.15), "very_high": (0.3, 0.08)}
     us.entry_wait_sec = 5
     cfg.codex.primary = True
+    cfg.codex.model, cfg.codex.effort = "gpt-6.2-astra", "max"
+    cfg.us.min_stop_pct = 0.01
+    cfg.us_cycle_min = 5
     g = cfg.guard
     g.trail_bars, g.trail_min_step, g.trail_gap = 3, 0.002, 0.003
     g.max_entries_per_day, g.loss_streak, g.cooldown_min = 30, 3, 30
     sc = cfg.scan
     sc.every_sec, sc.vol_mult, sc.max_per_hour, sc.min_gap_min = 30, 2.0, 20, 2
     sc.symbol_cooldown_min, sc.plan_vol_mult, sc.plan_max = 10, 1.3, 8
+    cfg.us_scan = replace(sc, every_sec=15, min_gap_min=1, symbol_cooldown_min=5, max_per_hour=30)
     cfg.ext.max_positions, cfg.ext.max_entries = 2, 5
     cfg.strategy = "scalp"
     return cfg
@@ -280,6 +284,12 @@ class Config:
     # 규칙 엔진·백테스트용
     risk: RiskConfig = field(default_factory=RiskConfig)
     universe: UniverseConfig = field(default_factory=UniverseConfig)
+
+    us_scan: ScanConfig = None
+    us_cycle_min: int = 0
+
+    def scanner(self, market: str):
+        return self.us_scan if market == "US" and self.us_scan else self.scan
 
     def sleeve(self, market: str) -> SleeveConfig:
         return self.kr if market == "KR" else self.us

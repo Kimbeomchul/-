@@ -238,3 +238,22 @@ def test_codex_proposes_and_claude_reviews_scalp_entries(setup, monkeypatch, app
     assert bool(result.data["actions"]) == approved
     assert result.data["plans"] == []
     assert "Claude" in result.notes[0]
+
+
+def test_primary_scalp_invokes_astra_max(setup, monkeypatch):
+    from kstock_bot.config import apply_scalp
+
+    _, council, *_ = setup
+    council.codex.cfg = apply_scalp(Config()).codex
+    run = council.codex.run
+    calls = []
+
+    def capture(prompt, timeout, effort=None):
+        calls.append(council.codex.command(Path("out.txt"), effort))
+        return run(prompt, timeout, effort)
+
+    monkeypatch.setattr(council.codex, "run", capture)
+    monkeypatch.setenv("FAKE_CODEX_ANSWER", json.dumps({"actions": []}))
+    assert council.cycle("US", "분봉 확인", {}, "규칙", quick=True).ok
+    assert calls[0][calls[0].index("-m") + 1] == "gpt-6.2-astra"
+    assert 'model_reasoning_effort="max"' in calls[0]

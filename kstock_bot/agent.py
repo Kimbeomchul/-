@@ -486,7 +486,7 @@ class Council:
     def label(self) -> str:
         """지금 누가 판단하는지 (로그 한 줄용)."""
         if self.codex.cfg.primary:
-            return "Codex 주 판단 · Claude 주문안 검증"
+            return f"Codex {self.codex.model_name} ({self.codex.cfg.effort}) 주 판단 · Claude 주문안 검증"
         if self.codex.available and not self.codex.cooling():
             return "Claude(발굴) + Codex(승인)"
         return "Claude" + (" (Codex 한도로 쉬는 중)" if self.codex.available else "")
@@ -582,7 +582,7 @@ class Council:
         else:
             model, effort, timeout, x_timeout = c.cycle_model, c.cycle_effort, c.cycle_timeout, self.codex.cfg.timeout
         if self.codex.cfg.primary:
-            cr = self.codex.run(prompt, min(timeout, 45), "medium")
+            cr = self.codex.run(prompt, min(timeout, 45), self.codex.cfg.effort)
             self.codex.save_raw(market, "판단", cr)
             return self.review(market, phase, snapshot, rules, cr, 35)
         cr = self.claude.run(prompt, model, effort, timeout, web=c.web_search)

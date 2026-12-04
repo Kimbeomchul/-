@@ -235,6 +235,22 @@ class TossMarket:
                 break
         return out[-count:]
 
+    def session_minutes(self, symbol: str, start: datetime, end: datetime) -> List[Candle]:
+        """요청한 정규장 구간의 분봉만 조회. 마지막 봉의 종료 시각까지 포함."""
+        before = (end + timedelta(minutes=1)).isoformat() + "+09:00"
+        candles = {}
+        cursors = set()
+        while before and before not in cursors:
+            cursors.add(before)
+            res = self.c.call("GET", "/api/v1/candles", {"symbol": symbol, "interval": "1m",
+                              "count": 200, "before": before}, group="MARKET_DATA_CHART", per_sec=15)
+            batch = _candles(res["candles"], True)
+            candles.update((b.ts, b) for b in batch if start <= b.ts < end)
+            if not batch or min(b.ts for b in batch) <= start:
+                break
+            before = res.get("nextBefore")
+        return [candles[t] for t in sorted(candles)]
+
     def minute_raw(self, code: str, day: str = None, before: str = None, pages: int = 4) -> List[Candle]:
         """(국장) 1분봉 정규장 09:00~15:30만. day='YYYYMMDD' 미지정 시 오늘."""
         day = day or now_kst().strftime("%Y%m%d")
