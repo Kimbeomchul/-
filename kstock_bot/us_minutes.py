@@ -1,4 +1,4 @@
-"""미장 1분봉 전달용 수집기. 계좌 데이터 없이 종목별 월간 ZIP을 만든다."""
+"""국장·미장 1분봉 전달용 수집기. 계좌 데이터 없이 종목별 월간 ZIP을 만든다."""
 import csv
 import io
 import os
@@ -12,6 +12,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 from .net import now_kst
 
 DEFAULT_SYMBOLS = "S,ATRC,CHPT,ALVO,SNDK,AAPL,NVDA,AMD,QQQ,SPY"
+KR_SYMBOLS = "005930,000660,005380,035420,035720,006400,247540,086520,069500,229200"
 HEADER = ["time_kst", "open", "high", "low", "close", "volume"]
 
 
@@ -22,18 +23,21 @@ def _csv(rows):
     return buf.getvalue()
 
 
-def collect(market, root: Path, symbols: str, days: int, now=None):
+def collect(market, root: Path, symbols: str, days: int, now=None, *, region="us"):
+    if region not in ("us", "kr"):
+        raise ValueError("지원 시장: us, kr")
     codes = list(dict.fromkeys(s.strip().upper() for s in symbols.split(",")))
-    if not all(re.fullmatch(r"[A-Z][A-Z0-9.-]{0,11}", s) for s in codes):
-        raise ValueError("미국 티커를 쉼표로 구분해 주세요")
+    pattern = r"[0-9]{6}" if region == "kr" else r"[A-Z][A-Z0-9.-]{0,11}"
+    if not all(re.fullmatch(pattern, s) for s in codes):
+        raise ValueError("시장에 맞는 종목코드를 쉼표로 구분해 주세요")
     now = now or now_kst()
     # 정오~정오 KST는 서머타임에도 미국 정규장 한 세션을 가르지 않는다.
-    end = datetime.combine(now.date(), time(12))
+    end = datetime.combine(now.date(), time(0 if region == "kr" else 12))
     if now < end:
         end -= timedelta(days=1)
     start = end - timedelta(days=days)
-    cache = root / "us_minutes_cache"
-    dest = root / f"us_minutes_{start:%Y%m%d}_{end:%Y%m%d}"
+    cache = root / f"{region}_minutes_cache"
+    dest = root / f"{region}_minutes_{start:%Y%m%d}_{end:%Y%m%d}"
     dest.mkdir(parents=True, exist_ok=True)
     for symbol in codes:
         folder = cache / symbol
