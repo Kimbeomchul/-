@@ -193,7 +193,7 @@ def main() -> None:
     _utf8_console()
     _load_env_file()
     ap = argparse.ArgumentParser(description="국장·미장 매매 봇 (판단: Claude + Codex)")
-    ap.add_argument("command", nargs="?", default="run", choices=["run", "check", "status", "log", "export", "collect", "backfill", "backtest", "us-minutes", "kr-minutes"])
+    ap.add_argument("command", nargs="?", default="run", choices=["run", "check", "status", "log", "export", "collect", "backfill", "backtest", "us-minutes", "kr-minutes", "all-minutes"])
     ap.add_argument("--test", action="store_true", help="모의투자 (가짜돈, 실제 주문 없음)")
     ap.add_argument("--demo", action="store_true", help="키 없이 가짜 데이터로 시연")
     ap.add_argument("--market", choices=["kr", "us", "all"], default="all", help="돌릴 시장")
@@ -213,7 +213,7 @@ def main() -> None:
     ap.add_argument("--symbols", help="국장 종목코드 또는 미국 티커 (쉼표 구분)")
     args = ap.parse_args()
     if args.days is None:
-        args.days = 14 if args.command in ("export", "backtest") else 365 if args.command in ("us-minutes", "kr-minutes") else 250
+        args.days = 14 if args.command in ("export", "backtest") else 365 if args.command in ("us-minutes", "kr-minutes", "all-minutes") else 250
     if args.days < 1:
         ap.error("--days 는 1 이상이어야 합니다")
     if args.command == "backtest" and not 0 < args.capital < float("inf"):
@@ -240,11 +240,17 @@ def main() -> None:
     home = root / ("test" if args.test else "real")
     home.mkdir(parents=True, exist_ok=True)
 
-    if args.command in ("us-minutes", "kr-minutes"):
+    if args.command in ("us-minutes", "kr-minutes", "all-minutes"):
         from .us_minutes import collect
         live = root / "real"
         live.mkdir(exist_ok=True)
         with _run_lock(live):
+            if args.command == "all-minutes":
+                if args.symbols:
+                    ap.error("all-minutes는 전체 종목을 자동 조회합니다")
+                from .us_minutes import collect_all
+                collect_all(_toss()[1], root, args.days)
+                return
             kr = args.command == "kr-minutes"
             symbols = args.symbols if args.symbols is not None else (KR_SYMBOLS if kr else DEFAULT_SYMBOLS)
             collect(_toss()[1], root, symbols, args.days, region="kr" if kr else "us")
