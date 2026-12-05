@@ -193,7 +193,7 @@ def main() -> None:
     _utf8_console()
     _load_env_file()
     ap = argparse.ArgumentParser(description="국장·미장 매매 봇 (판단: Claude + Codex)")
-    ap.add_argument("command", nargs="?", default="run", choices=["run", "check", "status", "log", "export", "collect", "backfill", "backtest"])
+    ap.add_argument("command", nargs="?", default="run", choices=["run", "check", "status", "log", "export", "collect", "backfill", "backtest", "us-minutes"])
     ap.add_argument("--test", action="store_true", help="모의투자 (가짜돈, 실제 주문 없음)")
     ap.add_argument("--demo", action="store_true", help="키 없이 가짜 데이터로 시연")
     ap.add_argument("--market", choices=["kr", "us", "all"], default="all", help="돌릴 시장")
@@ -209,9 +209,11 @@ def main() -> None:
     ap.add_argument("--sync", action="store_true", help="미장 백테스트 누락 분봉을 토스에서 조회")
     ap.add_argument("--top", type=int, default=200, help="collect/backfill 대상: 거래대금 상위 몇 종목")
     ap.add_argument("--home", default=str(Path.home() / "kstock_bot_data"))
+    from .us_minutes import DEFAULT_SYMBOLS
+    ap.add_argument("--symbols", default=DEFAULT_SYMBOLS, help="us-minutes 미국 티커 (쉼표 구분)")
     args = ap.parse_args()
     if args.days is None:
-        args.days = 14 if args.command in ("export", "backtest") else 250
+        args.days = 14 if args.command in ("export", "backtest") else 365 if args.command == "us-minutes" else 250
     if args.days < 1:
         ap.error("--days 는 1 이상이어야 합니다")
     if args.command == "backtest" and not 0 < args.capital < float("inf"):
@@ -237,6 +239,14 @@ def main() -> None:
     root = Path(args.home)
     home = root / ("test" if args.test else "real")
     home.mkdir(parents=True, exist_ok=True)
+
+    if args.command == "us-minutes":
+        from .us_minutes import collect
+        live = root / "real"
+        live.mkdir(exist_ok=True)
+        with _run_lock(live):
+            collect(_toss()[1], root, args.symbols, args.days)
+        return
 
     if args.command == "status":
         f = home / "잔고.txt"
