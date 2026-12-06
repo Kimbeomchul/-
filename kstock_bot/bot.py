@@ -652,8 +652,11 @@ class Bot:
             if x.get("change") is None and r.get("change") is not None:
                 x["change"] = r["change"]
         try:
-            for r in self.m.rankings(market, "MARKET_TRADING_AMOUNT", "realtime", 20, True):
+            turnover = self.m.rankings(market, "MARKET_TRADING_AMOUNT", "realtime", 20, True)
+            for index, r in enumerate(turnover, 1):
                 add(r, "거래대금상위")
+                if market == "KR":
+                    rows[r["symbol"]]["거래대금순위"] = int(r.get("rank") or index)
             for r in self.m.rankings(market, "TOP_GAINERS", "1d", 15, True):
                 add(r, "상승률상위")
             try:
@@ -698,14 +701,20 @@ class Bot:
         rows = {s: x for s, x in rows.items() if x.get("amount") is None or x["amount"] >= scfg.min_amount}
         for x in rows.values():
             x["score"] = self._momentum_score(x, scfg)
-        out = sorted(rows.values(), key=lambda x: (-x["score"], -(x.get("amount") or 0)))[:30]
+        def priority(row):
+            rank = row.get("거래대금순위")
+            # Keep the five turnover leaders visible even when other ranking feeds overlap.
+            tier = 0 if rank and rank <= 5 else 1 if rank else 2
+            return tier, -row["score"], -(row.get("amount") or 0)
+
+        out = sorted(rows.values(), key=priority)[:30]
         if market == "KR":
             for x in out[:20]:
                 x.update(self._kr_detail(x["symbol"], x.get("price")))
                 vr = x.get("거래량_20일평균대비")
                 if vr:
                     x["score"] = round(x["score"] + min(vr, 6.0) - 1, 1)
-            out.sort(key=lambda x: (-x["score"], -(x.get("amount") or 0)))
+            out.sort(key=priority)
         for x in out:
             x.pop("_mcap", None)
         if market == "KR":
@@ -979,7 +988,13 @@ class Bot:
             except Exception:
                 continue
             if sig:
-                out.append({"symbol": sym, "name": c.get("name", ""), "signal": sig, "change": c.get("change")})
+                signal = {"symbol": sym, "name": c.get("name", ""), "signal": sig, "change": c.get("change")}
+                if market == "KR":
+                    for key in ("거래대금순위", "amount", "tags", "거래량_20일평균대비", "수급_기준일",
+                                "외인_최근일_억", "기관_최근일_억"):
+                        if key in c:
+                            signal[key] = c[key]
+                out.append(signal)
         return out[:3]
 
     def _try_signals(self, market: str, now: datetime, ext: str = None) -> bool:
